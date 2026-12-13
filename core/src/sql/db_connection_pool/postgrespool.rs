@@ -32,10 +32,16 @@ pub enum Error {
         source: bb8_postgres::tokio_postgres::Error,
     },
 
-    #[snafu(display("PostgreSQL connection failed.\n{source}\nAdjust the connection pool parameters for sufficient capacity."))]
+    #[snafu(display("PostgreSQL connection failed: {source}. Ensure the PostgreSQL server is running and reachable."))]
     ConnectionPoolRunError {
         source: bb8::RunError<bb8_postgres::tokio_postgres::Error>,
     },
+
+    /// No pooled connection became available within the pool's connection timeout.
+    /// Every connection attempt failing (the server is down or unreachable) ends the
+    /// same way as every connection being in use, so the message names both.
+    #[snafu(display("PostgreSQL connection failed: timed out waiting for a connection from the connection pool. Ensure the PostgreSQL server is running and reachable. If it is, every pooled connection is in use: reduce concurrent queries or increase the connection pool size."))]
+    ConnectionPoolTimedOut,
 
     #[snafu(display(
         "Invalid parameter: {parameter_name}. Ensure the parameter name is correct."
@@ -587,9 +593,7 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
         bb8::RunError::User(ConnectionManagerError::PasswordProvider(e)) => {
             Error::PasswordProviderError { source: e }
         }
-        bb8::RunError::TimedOut => Error::ConnectionPoolRunError {
-            source: bb8::RunError::TimedOut,
-        },
+        bb8::RunError::TimedOut => Error::ConnectionPoolTimedOut,
     }
 }
 
@@ -750,6 +754,18 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
     fn connection_manager_error_display() {
         let err = ConnectionManagerError::PasswordProvider("token expired".into());
         assert_eq!(err.to_string(), "password provider error: token expired");
+    }
+
+    /// A pool timeout is what a server that is down produces too, so the message
+    /// must not only blame the pool's capacity, and must read as one line.
+    #[test]
+    fn a_pool_timeout_names_an_unreachable_server_as_well_as_the_pool() {
+        let message = map_pool_run_error(bb8::RunError::TimedOut).to_string();
+        assert_eq!(
+            message,
+            "PostgreSQL connection failed: timed out waiting for a connection from the connection pool. Ensure the PostgreSQL server is running and reachable. If it is, every pooled connection is in use: reduce concurrent queries or increase the connection pool size."
+        );
+        assert!(!message.contains('\n'));
     }
 
     #[test]
