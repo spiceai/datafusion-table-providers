@@ -111,6 +111,26 @@ pub enum ConnectionManagerError {
     PasswordProvider(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// The error and its causes on one line. tokio-postgres prints only its outermost
+/// message ("error connecting to server"), so the cause, such as "Connection refused",
+/// would otherwise be lost.
+fn describe_connect_failure(e: &ConnectionManagerError) -> String {
+    let mut message = e.to_string();
+    let mut source = match e {
+        ConnectionManagerError::Postgres(e) => std::error::Error::source(e),
+        ConnectionManagerError::PasswordProvider(e) => e.source(),
+    };
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !message.contains(&cause_text) {
+            message.push_str(": ");
+            message.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 impl std::fmt::Display for ConnectionManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -238,7 +258,9 @@ impl bb8::ManageConnection for ConnectionManager {
         .await;
         if let Err(e) = &result {
             // No receiver just means no checkout is waiting on this attempt.
-            let _ = self.connect_failures.send(Arc::from(e.to_string()));
+            let _ = self
+                .connect_failures
+                .send(Arc::from(describe_connect_failure(e)));
         }
         result
     }
@@ -872,6 +894,10 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             err.to_string()
                 .contains("Ensure the PostgreSQL server is running and reachable."),
             "{err}"
+        );
+        assert!(
+            err.to_string().contains("Connection refused"),
+            "the message should carry the cause of the failed attempt: {err}"
         );
         assert!(
             elapsed < std::time::Duration::from_secs(5),
