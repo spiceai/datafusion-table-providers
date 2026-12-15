@@ -72,6 +72,19 @@ pub(super) async fn get_postgres_connection_pool(
     Ok(pool)
 }
 
+/// Creates a connection pool against a specific database in the test container.
+#[instrument]
+pub(super) async fn get_postgres_connection_pool_for_db(
+    port: usize,
+    db: &str,
+) -> Result<PostgresConnectionPool, anyhow::Error> {
+    let mut params = get_pg_params(port);
+    params.insert("pg_db".to_string(), db.to_string());
+    let pool = PostgresConnectionPool::new(to_secret_map(params)).await?;
+
+    Ok(pool)
+}
+
 /// Creates a connection pool using [`PostgresConnectionPool::new_with_password_provider`]
 /// with a [`StaticPasswordProvider`], exercising the dynamic password path.
 #[instrument]

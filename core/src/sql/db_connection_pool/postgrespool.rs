@@ -191,25 +191,62 @@ impl ConnectionManager {
     }
 }
 
+/// Session `TimeZone` pinned on every connection this pool opens.
+///
+/// Arrow maps Postgres `timestamptz` to `Timestamp(_, "UTC")`, and DataFusion evaluates
+/// `date_trunc`, `extract`/`date_part`, and `CAST(.. AS DATE)` on that type in UTC. When
+/// those functions are pushed down (federation / `SqlTable`), Postgres evaluates them in
+/// the session `TimeZone`, which otherwise defaults to the server, database, or role
+/// setting. A source on `America/Los_Angeles` would then bucket the same instants into
+/// different months, hours, or days than the local / accelerated plan. Pinning the
+/// session to UTC makes pushed-down results match local evaluation, the same way the
+/// MySQL pool pins `time_zone = '+00:00'`.
+pub const SESSION_TIME_ZONE: &str = "UTC";
+
+/// Statement that pins [`SESSION_TIME_ZONE`].
+///
+/// Uses the one-word `timezone` parameter with `TO`, which both PostgreSQL (parameter
+/// names are case-insensitive, canonical `TimeZone`) and Amazon Redshift document. See
+/// <https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-TIMEZONE> and
+/// <https://docs.aws.amazon.com/redshift/latest/dg/r_timezone_config.html>.
+const SET_SESSION_TIME_ZONE: &str = "SET timezone TO 'UTC'";
+
 /// Applies per-connection session configuration after a connection is established.
 ///
-/// Redshift surfaces Spectrum complex external columns (`ARRAY`/`STRUCT`/`MAP`) and
-/// `SUPER` values as JSON text only when `json_serialization_enable` is on; otherwise
-/// selecting such a column errors server-side. `json_serialization_parse_nested_strings`
-/// additionally renders nested string fields that hold valid JSON inline (unescaped)
-/// rather than as escaped string literals, so the decoded values match their schema.
+/// 1. `SET timezone TO 'UTC'` (see [`SESSION_TIME_ZONE`]). This is required: if the
+///    server rejects it the connection is not handed out, because every pushed-down
+///    timestamp function would otherwise silently follow the server's zone. It runs as
+///    its own round-trip so that a later optional `SET` failing cannot roll it back (a
+///    multi-statement simple query runs in one implicit transaction). Redshift supports
+///    the same `SET timezone` statement and already defaults sessions to UTC, so no
+///    Redshift special case is needed; if a Redshift-compatible endpoint ever rejects it
+///    the error surfaces with the `SET` named in it rather than being swallowed.
 ///
-/// These parameters only exist on Redshift, so rather than spend a `SELECT version()`
-/// round-trip detecting the variant we apply them optimistically and treat vanilla
-/// PostgreSQL's "unrecognized configuration parameter" error (`SQLSTATE 42704`) as a
-/// no-op. The `SET`s run outside a transaction, so a failure leaves the connection
-/// usable.
+/// 2. Redshift surfaces Spectrum complex external columns (`ARRAY`/`STRUCT`/`MAP`) and
+///    `SUPER` values as JSON text only when `json_serialization_enable` is on; otherwise
+///    selecting such a column errors server-side. `json_serialization_parse_nested_strings`
+///    additionally renders nested string fields that hold valid JSON inline (unescaped)
+///    rather than as escaped string literals, so the decoded values match their schema.
+///
+///    These parameters only exist on Redshift, so rather than spend a `SELECT version()`
+///    round-trip detecting the variant we apply them optimistically and treat vanilla
+///    PostgreSQL's "unrecognized configuration parameter" error (`SQLSTATE 42704`) as a
+///    no-op. The `SET`s run outside a transaction, so a failure leaves the connection
+///    usable.
 ///
 /// See <https://docs.aws.amazon.com/redshift/latest/dg/r_json_serialization_enable.html>
 /// and <https://docs.aws.amazon.com/redshift/latest/dg/r_json_serialization_parse_nested_strings.html>.
 async fn configure_session(
     client: &tokio_postgres::Client,
 ) -> std::result::Result<(), ConnectionManagerError> {
+    if let Err(e) = client.batch_execute(SET_SESSION_TIME_ZONE).await {
+        tracing::warn!(
+            "Postgres server rejected `{SET_SESSION_TIME_ZONE}`; refusing the connection so \
+             pushed-down timestamp functions cannot follow the server time zone: {e}"
+        );
+        return Err(e.into());
+    }
+
     if let Err(e) = client
         .batch_execute(
             "SET json_serialization_enable TO true; \

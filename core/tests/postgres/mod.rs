@@ -1693,3 +1693,160 @@ async fn test_postgres_partitioned_table_query(container_manager: &Mutex<Contain
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1, "Should return only matching row");
 }
+
+/// Instants that land in a different month, day, and hour in UTC than in
+/// `America/Los_Angeles` (UTC-8 in winter). Shared by the session time zone tests.
+const TZ_SEED_SQL: &str = "CREATE TABLE tz_events (id INT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL);
+     INSERT INTO tz_events VALUES
+       (1, '2026-01-01 03:00:00+00'),
+       (2, '2026-01-31 23:30:00+00'),
+       (3, '2026-02-01 07:59:59+00');";
+
+/// `date_trunc('month')`, `extract(hour)`, and `::date` on `timestamptz`, rendered as text so
+/// the assertion does not depend on how the client decodes timestamps.
+const TZ_PROBE_SQL: &str = "SELECT id,
+            date_trunc('month', ts)::timestamp::text AS m,
+            extract(hour FROM ts)::int AS h,
+            (ts::date)::text AS d
+       FROM tz_events ORDER BY id";
+
+/// UTC answers: what DataFusion computes for `Timestamp(_, \"UTC\")`, and what pushed-down SQL
+/// must return on every connection this pool opens.
+const TZ_UTC_EXPECTED: [(i32, &str, i32, &str); 3] = [
+    (1, "2026-01-01 00:00:00", 3, "2026-01-01"),
+    (2, "2026-01-01 00:00:00", 23, "2026-01-31"),
+    (3, "2026-02-01 00:00:00", 7, "2026-02-01"),
+];
+
+/// The read-path shape the unparser pushes down for a `timestamptz` filter: a UTC instant
+/// written with its offset and cast to `timestamp`. PostgreSQL drops the offset and compares
+/// `timestamptz < timestamp` in the session `TimeZone`, so only a UTC session counts the rows
+/// before `2026-02-01T00:00:00Z` (ids 1 and 2).
+const TZ_FILTER_SQL: &str = "SELECT count(*) FROM tz_events
+       WHERE ts < CAST('2026-02-01T00:00:00+00:00' AS TIMESTAMP)";
+
+async fn tz_filter_count(
+    conn: &datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection,
+) -> i64 {
+    conn.conn
+        .query_one(TZ_FILTER_SQL, &[])
+        .await
+        .expect("filter query should succeed")
+        .get(0)
+}
+
+async fn tz_probe(
+    conn: &datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection,
+) -> Vec<(i32, String, i32, String)> {
+    conn.conn
+        .query(TZ_PROBE_SQL, &[])
+        .await
+        .expect("probe query should succeed")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+fn tz_expected(rows: &[(i32, &str, i32, &str)]) -> Vec<(i32, String, i32, String)> {
+    rows.iter()
+        .map(|(id, m, h, d)| (*id, (*m).to_string(), *h, (*d).to_string()))
+        .collect()
+}
+
+/// Pushed-down `date_trunc` / `extract` / `::date` on `timestamptz` must evaluate in UTC even
+/// when the source database defaults to a non-UTC `TimeZone`, so federated answers match the
+/// local / accelerated plan. A UTC database is the control.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_postgres_session_time_zone_is_utc(container_manager: &Mutex<ContainerManager>) {
+    let mut cm = container_manager.lock().await;
+    if !cm.claimed {
+        cm.claimed = true;
+        start_container(&mut cm).await;
+    }
+    let port = cm.port;
+
+    let admin = common::get_postgres_connection_pool(port)
+        .await
+        .expect("Postgres connection pool should be created");
+    let admin_conn = admin
+        .connect_direct()
+        .await
+        .expect("Connection should be established");
+    for stmt in [
+        "DROP DATABASE IF EXISTS tz_la",
+        "CREATE DATABASE tz_la",
+        "ALTER DATABASE tz_la SET timezone TO 'America/Los_Angeles'",
+        "DROP DATABASE IF EXISTS tz_utc",
+        "CREATE DATABASE tz_utc",
+        "ALTER DATABASE tz_utc SET timezone TO 'UTC'",
+    ] {
+        admin_conn
+            .conn
+            .batch_execute(stmt)
+            .await
+            .unwrap_or_else(|e| panic!("{stmt} should succeed: {e}"));
+    }
+    drop(admin_conn);
+
+    for db in ["tz_la", "tz_utc"] {
+        let pool = common::get_postgres_connection_pool_for_db(port, db)
+            .await
+            .expect("Postgres connection pool should be created");
+        let conn = pool
+            .connect_direct()
+            .await
+            .expect("Connection should be established");
+        conn.conn
+            .batch_execute(TZ_SEED_SQL)
+            .await
+            .expect("seed should succeed");
+
+        let tz: String = conn
+            .conn
+            .query_one("SHOW TimeZone", &[])
+            .await
+            .expect("SHOW TimeZone should succeed")
+            .get(0);
+        assert_eq!(tz, "UTC", "{db}: pool connections must pin TimeZone=UTC");
+        assert_eq!(
+            tz_probe(&conn).await,
+            tz_expected(&TZ_UTC_EXPECTED),
+            "{db}: pushed-down timestamptz functions must evaluate in UTC"
+        );
+        assert_eq!(
+            tz_filter_count(&conn).await,
+            2,
+            "{db}: a pushed-down timestamptz filter must compare in UTC"
+        );
+    }
+
+    // Guard the guard: prove `tz_la` really defaults to a non-UTC zone. `RESET` falls back to
+    // the database default, which shifts every answer. Use a throwaway pool so the reset
+    // connection is never handed to another test.
+    let pool = common::get_postgres_connection_pool_for_db(port, "tz_la")
+        .await
+        .expect("Postgres connection pool should be created");
+    let conn = pool
+        .connect_direct()
+        .await
+        .expect("Connection should be established");
+    conn.conn
+        .batch_execute("RESET timezone")
+        .await
+        .expect("RESET timezone should succeed");
+    assert_eq!(
+        tz_probe(&conn).await,
+        tz_expected(&[
+            (1, "2025-12-01 00:00:00", 19, "2025-12-31"),
+            (2, "2026-01-01 00:00:00", 15, "2026-01-31"),
+            (3, "2026-01-01 00:00:00", 23, "2026-01-31"),
+        ]),
+        "control: without the session pin the server zone (America/Los_Angeles) applies"
+    );
+    assert_eq!(
+        tz_filter_count(&conn).await,
+        3,
+        "control: without the session pin the filter bound moves to 2026-02-01T08:00:00Z"
+    );
+}
