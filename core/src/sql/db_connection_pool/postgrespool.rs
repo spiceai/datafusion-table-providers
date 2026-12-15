@@ -11,7 +11,7 @@ use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use snafu::{prelude::*, ResultExt};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::broadcast};
 use tokio_postgres;
 
 use super::{
@@ -32,10 +32,22 @@ pub enum Error {
         source: bb8_postgres::tokio_postgres::Error,
     },
 
-    #[snafu(display("PostgreSQL connection failed.\n{source}\nAdjust the connection pool parameters for sufficient capacity."))]
+    #[snafu(display("PostgreSQL connection failed: {source}. Ensure the PostgreSQL server is running and reachable."))]
     ConnectionPoolRunError {
         source: bb8::RunError<bb8_postgres::tokio_postgres::Error>,
     },
+
+    /// No pooled connection became available within the pool's connection timeout.
+    /// Every connection attempt failing (the server is down or unreachable) ends the
+    /// same way as every connection being in use, so the message names both.
+    #[snafu(display("PostgreSQL connection failed: timed out waiting for a connection from the connection pool. Ensure the PostgreSQL server is running and reachable. If it is, every pooled connection is in use: reduce concurrent queries or increase the connection pool size."))]
+    ConnectionPoolTimedOut,
+
+    /// A checkout needed a new connection and the attempt to open it failed, so the
+    /// server is down, unreachable or refusing the connection. Returned as soon as the
+    /// attempt fails instead of after the pool's connection timeout.
+    #[snafu(display("PostgreSQL connection failed: {message}. Ensure the PostgreSQL server is running and reachable."))]
+    ConnectionAttemptFailed { message: String },
 
     #[snafu(display(
         "Invalid parameter: {parameter_name}. Ensure the parameter name is correct."
@@ -99,6 +111,26 @@ pub enum ConnectionManagerError {
     PasswordProvider(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// The error and its causes on one line. tokio-postgres prints only its outermost
+/// message ("error connecting to server"), so the cause, such as "Connection refused",
+/// would otherwise be lost.
+fn describe_connect_failure(e: &ConnectionManagerError) -> String {
+    let mut message = e.to_string();
+    let mut source = match e {
+        ConnectionManagerError::Postgres(e) => std::error::Error::source(e),
+        ConnectionManagerError::PasswordProvider(e) => e.source(),
+    };
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !message.contains(&cause_text) {
+            message.push_str(": ");
+            message.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 impl std::fmt::Display for ConnectionManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -135,7 +167,13 @@ pub struct ConnectionManager {
     config: Config,
     tls: MakeTlsConnector,
     password_provider: Option<Arc<dyn PasswordProvider>>,
+    /// Announces every failed attempt to open a connection, so a checkout waiting for
+    /// one can fail at once rather than wait out the pool's connection timeout.
+    connect_failures: broadcast::Sender<Arc<str>>,
 }
+
+/// Failures are only a wake-up signal; a lagging receiver still sees that one happened.
+const CONNECT_FAILURE_CHANNEL_CAPACITY: usize = 16;
 
 impl ConnectionManager {
     fn new(config: Config, tls: MakeTlsConnector) -> Self {
@@ -143,6 +181,7 @@ impl ConnectionManager {
             config,
             tls,
             password_provider: None,
+            connect_failures: broadcast::channel(CONNECT_FAILURE_CHANNEL_CAPACITY).0,
         }
     }
 
@@ -194,26 +233,36 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<tokio_postgres::Client, ConnectionManagerError> {
-        let (client, connection) = if let Some(provider) = &self.password_provider {
-            let password = provider
-                .get_password()
-                .await
-                .map_err(ConnectionManagerError::PasswordProvider)?;
-            let mut config = self.config.clone();
-            config.password(password.expose_secret());
-            config.connect(self.tls.clone()).await?
-        } else {
-            self.config.connect(self.tls.clone()).await?
-        };
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                tracing::debug!("postgres connection error: {e}");
-            }
-        });
+        let result: std::result::Result<tokio_postgres::Client, ConnectionManagerError> = async {
+            let (client, connection) = if let Some(provider) = &self.password_provider {
+                let password = provider
+                    .get_password()
+                    .await
+                    .map_err(ConnectionManagerError::PasswordProvider)?;
+                let mut config = self.config.clone();
+                config.password(password.expose_secret());
+                config.connect(self.tls.clone()).await?
+            } else {
+                self.config.connect(self.tls.clone()).await?
+            };
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    tracing::debug!("postgres connection error: {e}");
+                }
+            });
 
-        configure_session(&client).await?;
+            configure_session(&client).await?;
 
-        Ok(client)
+            Ok(client)
+        }
+        .await;
+        if let Err(e) = &result {
+            // No receiver just means no checkout is waiting on this attempt.
+            let _ = self
+                .connect_failures
+                .send(Arc::from(describe_connect_failure(e)));
+        }
+        result
     }
 
     async fn is_valid(
@@ -232,6 +281,7 @@ impl bb8::ManageConnection for ConnectionManager {
 #[derive(Debug)]
 pub struct PostgresConnectionPool {
     pool: Arc<bb8::Pool<ConnectionManager>>,
+    connect_failures: broadcast::Sender<Arc<str>>,
     join_push_down: JoinPushDown,
     unsupported_type_action: UnsupportedTypeAction,
     io_handle: Option<Handle>,
@@ -401,6 +451,7 @@ impl PostgresConnectionPool {
         if let Some(provider) = password_provider {
             manager = manager.with_password_provider(provider);
         }
+        let connect_failures = manager.connect_failures.clone();
         let error_sink = PostgresErrorSink::new();
 
         let mut connection_pool_size = 10; // The BB8 default is 10
@@ -424,9 +475,7 @@ impl PostgresConnectionPool {
                 })?);
         }
 
-        let mut pool_builder = bb8::Pool::builder()
-            .max_size(connection_pool_size)
-            .error_sink(Box::new(error_sink));
+        let mut pool_builder = pool_builder(connection_pool_size).error_sink(Box::new(error_sink));
 
         if let Some(min_idle) = connection_pool_min_idle {
             pool_builder = pool_builder.min_idle(Some(min_idle));
@@ -458,6 +507,7 @@ impl PostgresConnectionPool {
 
         Ok(PostgresConnectionPool {
             pool: Arc::new(pool),
+            connect_failures,
             join_push_down,
             unsupported_type_action: UnsupportedTypeAction::default(),
             io_handle: None,
@@ -486,13 +536,14 @@ impl PostgresConnectionPool {
     /// Returns an error if there is a problem creating the connection pool.
     pub async fn connect_direct(&self) -> super::Result<PostgresConnection> {
         let pool = Arc::clone(&self.pool);
+        let failures = self.connect_failures.subscribe();
         let conn = if let Some(handle) = &self.io_handle {
             handle
-                .spawn(async move { pool.get_owned().await.map_err(map_pool_run_error) })
+                .spawn(checkout(pool, failures))
                 .await
                 .context(IoRuntimeSnafu)??
         } else {
-            pool.get_owned().await.map_err(map_pool_run_error)?
+            checkout(pool, failures).await?
         };
         // Deliberately does not apply `unsupported_type_action`, matching this
         // method's existing behavior; only the variant memo is shared, which
@@ -579,6 +630,60 @@ fn map_pool_build_error(e: ConnectionManagerError) -> Error {
     }
 }
 
+/// The pool's builder, with bb8's background connection retry turned off.
+///
+/// With retry on, a failed attempt is retried with a doubling backoff (200 ms up to
+/// half the connection timeout) inside the task that holds the pool's only pending
+/// slot, so while the server is down a checkout waits for that task's next attempt:
+/// queries failed after 0.02 s, 0.4 s, 0.7 s, 1.6 s, 3.2 s, 6.3 s, 12.8 s and 15 s in
+/// turn. With retry off, a failed attempt gives its slot back at once, so every
+/// checkout that finds no usable connection starts an attempt of its own and
+/// [`checkout`] returns that attempt's error. Nothing waits on a retry once the
+/// server is back either: the next checkout opens a connection.
+fn pool_builder(max_size: u32) -> bb8::Builder<ConnectionManager> {
+    bb8::Pool::builder()
+        .max_size(max_size)
+        .retry_connection(false)
+}
+
+/// Checks a connection out of the pool, failing as soon as an attempt to open a new
+/// connection fails.
+///
+/// bb8 opens connections in background tasks and retries a failed attempt until its
+/// connection timeout, sending each error to the error sink, never to the waiting
+/// checkout. With the server down, every checkout that finds no usable idle
+/// connection would wait the whole timeout (30 s by default) and then report only
+/// `TimedOut`. A checkout that an idle or newly opened connection satisfies is
+/// unaffected; only a failed connection attempt during the wait ends it early.
+///
+/// `failures` must be subscribed before the checkout starts, so an attempt the
+/// checkout itself triggers cannot fail unseen.
+async fn checkout(
+    pool: Arc<bb8::Pool<ConnectionManager>>,
+    mut failures: broadcast::Receiver<Arc<str>>,
+) -> Result<bb8::PooledConnection<'static, ConnectionManager>> {
+    let get = pool.get_owned();
+    tokio::pin!(get);
+    loop {
+        tokio::select! {
+            biased;
+            conn = &mut get => return conn.map_err(map_pool_run_error),
+            failure = failures.recv() => match failure {
+                Ok(message) => {
+                    return Err(Error::ConnectionAttemptFailed {
+                        message: message.to_string(),
+                    })
+                }
+                // Missed failures are still failures; the next `recv` returns one.
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return get.await.map_err(map_pool_run_error)
+                }
+            },
+        }
+    }
+}
+
 fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
     match e {
         bb8::RunError::User(ConnectionManagerError::Postgres(e)) => Error::ConnectionPoolRunError {
@@ -587,9 +692,7 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
         bb8::RunError::User(ConnectionManagerError::PasswordProvider(e)) => {
             Error::PasswordProviderError { source: e }
         }
-        bb8::RunError::TimedOut => Error::ConnectionPoolRunError {
-            source: bb8::RunError::TimedOut,
-        },
+        bb8::RunError::TimedOut => Error::ConnectionPoolTimedOut,
     }
 }
 
@@ -696,13 +799,14 @@ impl
         >,
     > {
         let pool = Arc::clone(&self.pool);
+        let failures = self.connect_failures.subscribe();
         let conn = if let Some(handle) = &self.io_handle {
             handle
-                .spawn(async move { pool.get_owned().await.map_err(map_pool_run_error) })
+                .spawn(checkout(pool, failures))
                 .await
                 .context(IoRuntimeSnafu)??
         } else {
-            let get_conn = async || pool.get_owned().await.map_err(map_pool_run_error);
+            let get_conn = async || checkout(pool, failures).await;
             run_async_with_tokio(get_conn).await?
         };
         Ok(Box::new(
@@ -750,6 +854,112 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
     fn connection_manager_error_display() {
         let err = ConnectionManagerError::PasswordProvider("token expired".into());
         assert_eq!(err.to_string(), "password provider error: token expired");
+    }
+
+    /// A pool timeout is what a server that is down produces too, so the message
+    /// must not only blame the pool's capacity, and must read as one line.
+    #[test]
+    fn a_pool_timeout_names_an_unreachable_server_as_well_as_the_pool() {
+        let message = map_pool_run_error(bb8::RunError::TimedOut).to_string();
+        assert_eq!(
+            message,
+            "PostgreSQL connection failed: timed out waiting for a connection from the connection pool. Ensure the PostgreSQL server is running and reachable. If it is, every pooled connection is in use: reduce concurrent queries or increase the connection pool size."
+        );
+        assert!(!message.contains('\n'));
+    }
+
+    /// With nothing listening, a checkout that needs a new connection must fail with
+    /// the connection error as soon as the attempt fails, not wait out the pool's
+    /// connection timeout and report only that it timed out.
+    #[tokio::test]
+    async fn a_checkout_fails_fast_when_the_server_refuses_connections() {
+        // Bind and drop a listener so the port is free and refuses connections.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind an ephemeral port")
+            .local_addr()
+            .expect("local address")
+            .port();
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .dbname("postgres");
+        let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
+        let manager = ConnectionManager::new(config, tls);
+        let failures = manager.connect_failures.subscribe();
+        let pool = pool_builder(2)
+            .connection_timeout(std::time::Duration::from_secs(30))
+            .build_unchecked(manager);
+
+        let started = std::time::Instant::now();
+        let result = checkout(Arc::new(pool), failures).await;
+        let elapsed = started.elapsed();
+
+        let Err(err) = result else {
+            panic!("a checkout with no server must fail");
+        };
+        assert!(
+            matches!(err, Error::ConnectionAttemptFailed { .. }),
+            "expected the connection error, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Ensure the PostgreSQL server is running and reachable."),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("Connection refused"),
+            "the message should carry the cause of the failed attempt: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the checkout waited {elapsed:?} instead of failing at the first refused attempt"
+        );
+    }
+
+    /// While the server stays down, every checkout must fail in well under a second,
+    /// not only the first: no checkout may wait for a background retry's backoff.
+    #[tokio::test]
+    async fn every_checkout_fails_fast_while_the_server_stays_down() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind an ephemeral port")
+            .local_addr()
+            .expect("local address")
+            .port();
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .dbname("postgres");
+        let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
+        let manager = ConnectionManager::new(config, tls);
+        let connect_failures = manager.connect_failures.clone();
+        let pool = Arc::new(
+            pool_builder(10)
+                .connection_timeout(std::time::Duration::from_secs(30))
+                .build_unchecked(manager),
+        );
+
+        let mut slowest = std::time::Duration::ZERO;
+        for attempt in 0..12 {
+            let started = std::time::Instant::now();
+            let result = checkout(Arc::clone(&pool), connect_failures.subscribe()).await;
+            let elapsed = started.elapsed();
+            slowest = slowest.max(elapsed);
+            let Err(err) = result else {
+                panic!("checkout {attempt} with no server must fail");
+            };
+            assert!(
+                matches!(err, Error::ConnectionAttemptFailed { .. }),
+                "checkout {attempt}: expected the connection error, got: {err}"
+            );
+        }
+        assert!(
+            slowest < std::time::Duration::from_secs(1),
+            "the slowest of 12 checkouts took {slowest:?}; a checkout waited for a retry backoff"
+        );
     }
 
     #[test]
