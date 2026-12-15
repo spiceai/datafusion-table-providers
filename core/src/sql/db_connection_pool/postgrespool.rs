@@ -475,9 +475,7 @@ impl PostgresConnectionPool {
                 })?);
         }
 
-        let mut pool_builder = bb8::Pool::builder()
-            .max_size(connection_pool_size)
-            .error_sink(Box::new(error_sink));
+        let mut pool_builder = pool_builder(connection_pool_size).error_sink(Box::new(error_sink));
 
         if let Some(min_idle) = connection_pool_min_idle {
             pool_builder = pool_builder.min_idle(Some(min_idle));
@@ -630,6 +628,22 @@ fn map_pool_build_error(e: ConnectionManagerError) -> Error {
         ConnectionManagerError::Postgres(e) => Error::ConnectionPoolError { source: e },
         ConnectionManagerError::PasswordProvider(e) => Error::PasswordProviderError { source: e },
     }
+}
+
+/// The pool's builder, with bb8's background connection retry turned off.
+///
+/// With retry on, a failed attempt is retried with a doubling backoff (200 ms up to
+/// half the connection timeout) inside the task that holds the pool's only pending
+/// slot, so while the server is down a checkout waits for that task's next attempt:
+/// queries failed after 0.02 s, 0.4 s, 0.7 s, 1.6 s, 3.2 s, 6.3 s, 12.8 s and 15 s in
+/// turn. With retry off, a failed attempt gives its slot back at once, so every
+/// checkout that finds no usable connection starts an attempt of its own and
+/// [`checkout`] returns that attempt's error. Nothing waits on a retry once the
+/// server is back either: the next checkout opens a connection.
+fn pool_builder(max_size: u32) -> bb8::Builder<ConnectionManager> {
+    bb8::Pool::builder()
+        .max_size(max_size)
+        .retry_connection(false)
 }
 
 /// Checks a connection out of the pool, failing as soon as an attempt to open a new
@@ -874,8 +888,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
         let manager = ConnectionManager::new(config, tls);
         let failures = manager.connect_failures.subscribe();
-        let pool = bb8::Pool::builder()
-            .max_size(2)
+        let pool = pool_builder(2)
             .connection_timeout(std::time::Duration::from_secs(30))
             .build_unchecked(manager);
 
@@ -902,6 +915,50 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "the checkout waited {elapsed:?} instead of failing at the first refused attempt"
+        );
+    }
+
+    /// While the server stays down, every checkout must fail in well under a second,
+    /// not only the first: no checkout may wait for a background retry's backoff.
+    #[tokio::test]
+    async fn every_checkout_fails_fast_while_the_server_stays_down() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind an ephemeral port")
+            .local_addr()
+            .expect("local address")
+            .port();
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .dbname("postgres");
+        let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
+        let manager = ConnectionManager::new(config, tls);
+        let connect_failures = manager.connect_failures.clone();
+        let pool = Arc::new(
+            pool_builder(10)
+                .connection_timeout(std::time::Duration::from_secs(30))
+                .build_unchecked(manager),
+        );
+
+        let mut slowest = std::time::Duration::ZERO;
+        for attempt in 0..12 {
+            let started = std::time::Instant::now();
+            let result = checkout(Arc::clone(&pool), connect_failures.subscribe()).await;
+            let elapsed = started.elapsed();
+            slowest = slowest.max(elapsed);
+            let Err(err) = result else {
+                panic!("checkout {attempt} with no server must fail");
+            };
+            assert!(
+                matches!(err, Error::ConnectionAttemptFailed { .. }),
+                "checkout {attempt}: expected the connection error, got: {err}"
+            );
+        }
+        assert!(
+            slowest < std::time::Duration::from_secs(1),
+            "the slowest of 12 checkouts took {slowest:?}; a checkout waited for a retry backoff"
         );
     }
 
