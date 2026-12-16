@@ -171,8 +171,36 @@ jobs:
         with:
           key: duckdb-release
 
+      # QUARANTINED, NOT FIXED: case_1_single_column is excluded here because it
+      # intermittently aborts the whole test binary (DuckDB 1.4.4 upsert bug,
+      # "Corrupt database file: computed checksum ..." / "empty child i = 2").
+      # See https://github.com/spiceai/datafusion-table-providers/issues/131
+      # It still runs in the non-required "DuckDB retention soak" job below.
+      # Remove this skip once #131 is fixed.
       - name: Run DuckDB integration tests
-        run: make test-integration-duckdb
+        run: make test-integration-duckdb DUCKDB_TEST_ARGS="--skip duckdb::upsert_retention_memory::upsert_with_retention_under_query_load_does_not_grow_memory::case_1_single_column"
+
+  # Quarantined, non-required: keeps running the flaky case so failures stay
+  # visible without failing the PR. Tracking issue (DuckDB 1.4.4 upsert bug):
+  # https://github.com/spiceai/datafusion-table-providers/issues/131
+  duckdb-retention-soak:
+    name: DuckDB retention soak (quarantined, non-required)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: duckdb-release
+
+      - name: Run quarantined DuckDB retention case
+        run: make test-integration-duckdb DUCKDB_TEST_ARGS="--exact duckdb::upsert_retention_memory::upsert_with_retention_under_query_load_does_not_grow_memory::case_1_single_column"
 
   python-integration-test:
     name: Python Tests
