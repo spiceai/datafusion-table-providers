@@ -11,6 +11,7 @@ use arrow::{
     array::RecordBatch,
     util::display::{ArrayFormatter, FormatOptions},
 };
+use bollard::models::HealthConfig;
 use chrono::TimeZone;
 use datafusion::{
     datasource::MemTable, execution::context::SessionContext, physical_plan::displayable,
@@ -22,6 +23,7 @@ use datafusion_table_providers::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::common;
+use crate::docker::ContainerRunnerBuilder;
 
 /// Zones chosen for what their offsets do at a local midnight.
 const ZONES: [&str; 19] = [
@@ -508,4 +510,73 @@ async fn zoned_timestamps_match_datafusion() {
     if let Some(container) = container {
         container.remove().await.expect("remove container");
     }
+}
+
+/// `CockroachDB` has no `make_interval` and no `timezone(interval, …)`, so a query sent whole
+/// would fail there.
+#[tokio::test]
+async fn an_engine_that_is_not_postgres_keeps_zoned_timestamps_local() {
+    let port = crate::get_random_port();
+    let container = ContainerRunnerBuilder::new(format!("zoned-timestamps-cockroach-{port}"))
+        .image("cockroachdb/cockroach:latest-v25.2".to_string())
+        .add_port_binding(26257, port.try_into().expect("a TCP port"))
+        .add_cmd_arg("start-single-node")
+        .add_cmd_arg("--insecure")
+        .healthcheck(HealthConfig {
+            test: Some(vec![
+                "CMD-SHELL".to_string(),
+                "curl -sf 'http://localhost:8080/health?ready=1'".to_string(),
+            ]),
+            interval: Some(500_000_000),
+            timeout: Some(2_000_000_000),
+            retries: Some(120),
+            start_period: None,
+            start_interval: None,
+        })
+        .build()
+        .expect("a container definition")
+        .run()
+        .await
+        .expect("container");
+
+    let mut params = common::get_pg_params(port);
+    params.remove("pg_pass");
+    params.insert("pg_user".to_string(), "root".to_string());
+    params.insert("pg_db".to_string(), "defaultdb".to_string());
+    let pool = PostgresConnectionPool::new(to_secret_map(params))
+        .await
+        .expect("pool");
+    pool.connect_direct()
+        .await
+        .expect("connect")
+        .conn
+        .batch_execute(
+            // 00:00 and 23:59 of one day in Seoul, then the next.
+            "CREATE TABLE zoned (id bigint PRIMARY KEY, ts timestamptz);
+             INSERT INTO zoned VALUES
+             (1, '2026-12-12 15:00:00+00'), (2, '2026-12-13 14:59:00+00'),
+             (3, '2026-12-13 15:00:00+00'), (4, NULL);",
+        )
+        .await
+        .expect("create");
+    let tables = Tables::new(pool, "zoned").await;
+    let query = "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d, count(*) AS n \
+                 FROM t GROUP BY 1 ORDER BY 1";
+    let (batches, plan) = Tables::run(&tables.federated, query).await.expect(query);
+    assert_eq!(
+        rows(&batches, true),
+        [
+            "2026-12-13T00:00:00+09:00 | 2",
+            "2026-12-14T00:00:00+09:00 | 1",
+            "NULL | 1"
+        ],
+        "{plan}"
+    );
+    let checked = tables.check(query).await.expect(query);
+    assert_eq!(checked.outcome, Outcome::Split, "{plan}");
+    // What names no zone is still sent.
+    let sent = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-13T00:00:00Z'";
+    let checked = tables.check(sent).await.expect(sent);
+    assert_eq!(checked.outcome, Outcome::Pushed, "{}", checked.plan);
+    container.remove().await.expect("remove container");
 }

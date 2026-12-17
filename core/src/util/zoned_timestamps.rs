@@ -380,6 +380,50 @@ fn skips_too_much(change: &OffsetChange) -> bool {
     })
 }
 
+/// Who builds `PostgreSQL` packages and says so in their version.
+const PACKAGERS: [&str; 3] = ["Debian", "Homebrew", "Ubuntu"];
+
+/// Whether `version` has exactly the form `PostgreSQL`'s build gives it:
+///
+/// `PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on <platform>, compiled by <compiler>, 64-bit`
+///
+/// Engines that start theirs the same way add their name to the release, in parentheses or at
+/// the end. From 10, because older ones are not tested.
+fn is_postgres(version: &str) -> bool {
+    let Some((release, rest)) = version
+        .strip_prefix("PostgreSQL ")
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    let Some((Ok(major), Ok(_))) = release
+        .split_once('.')
+        .map(|(major, minor)| (major.parse::<u16>(), minor.parse::<u16>()))
+    else {
+        return false;
+    };
+    let rest = match rest.strip_prefix('(').map(|rest| rest.split_once(") ")) {
+        None => rest,
+        Some(Some((package, rest)))
+            if package
+                .split(' ')
+                .next()
+                .is_some_and(|packager| PACKAGERS.contains(&packager)) =>
+        {
+            rest
+        }
+        Some(_) => return false,
+    };
+    major >= 10
+        && rest
+            .strip_prefix("on ")
+            .and_then(|rest| rest.split_once(", compiled by "))
+            .is_some_and(|(platform, compiler)| {
+                !platform.contains(' ')
+                    && (compiler.ends_with(", 64-bit") || compiler.ends_with(", 32-bit"))
+            })
+}
+
 /// The whole local hours that happen on both sides of `change`.
 fn repeated_hours(change: &OffsetChange) -> Vec<NaiveDateTime> {
     let first = change.at + i64::from(change.after);
@@ -419,6 +463,16 @@ impl ZonedTimestamps {
     #[must_use]
     pub fn postgres() -> Self {
         Self { allowed: true }
+    }
+
+    /// For the server whose `version()` is `version`: as [`Self::postgres`] if that is certain
+    /// to be `PostgreSQL` itself, and none otherwise. Many engines speak its protocol, and some
+    /// start their version with its name.
+    #[must_use]
+    pub fn for_server(version: &str) -> Self {
+        Self {
+            allowed: is_postgres(version),
+        }
     }
 
     /// The rule that writes a candidate plan in terms the engine shares, to run before
@@ -1800,6 +1854,53 @@ mod tests {
             let plan = rewrite(&ZonedTimestamps::postgres(), plan(sql).await);
             let found = contains_unsupported_functions(&plan, &support).expect(sql);
             assert_eq!(found, unsupported, "{sql}");
+        }
+    }
+
+    /// The versions are what the servers report.
+    #[tokio::test]
+    async fn only_postgres_itself_is_sent_a_zoned_timestamp() {
+        let sql = "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d FROM t";
+        for version in [
+            // Docker's images, from the oldest release tested.
+            "PostgreSQL 10.21 (Debian 10.21-1.pgdg90+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 6.3.0-18+deb9u1) 6.3.0 20170516, 64-bit",
+            "PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+            "PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+            // The forms of other packages.
+            "PostgreSQL 16.2 (Homebrew) on aarch64-apple-darwin23.2.0, compiled by Apple clang version 15.0.0, 64-bit",
+            "PostgreSQL 16.2 (Ubuntu 16.2-1.pgdg22.04+1) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+        ] {
+            let zones = ZonedTimestamps::for_server(version);
+            assert!(sent(&zones, sql).await.is_some(), "{version}");
+        }
+        for version in [
+            // What these engines report.
+            "CockroachDB CCL v25.2.32 (aarch64-unknown-linux-gnu, built 2026/12/16 04:47:42, go1.23.12 X:nocoverageredesign)",
+            "PostgreSQL 15.12-YB-2026.1.3.3-b0 on aarch64-unknown-linux-gnu, compiled by clang version 21.1.1 (https://github.com/yugabyte/llvm-project.git efca861cc42178cc4c555d605b36c79d7d121cc1), 64-bit",
+            "PostgreSQL 13.14.0-RisingWave-3.1.2 (f9581c23dac51d91996f9976d6ba490f0b86a4fe)",
+            "PostgreSQL 9.5 on aarch64-unknown-linux-gnu (Materialize 26.55.0)",
+            "PostgreSQL 12.3, compiled by Visual C++ build 1914, 64-bit, QuestDB",
+            // Forms that leave it open, each one step from the one that is certain.
+            "PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2, Redshift 1.0.12345",
+            "PostgreSQL 16.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2, Redshift 1.0.12345",
+            "PostgreSQL 16.2 (Another Database 7.0) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16.2 (Debianish 16.2) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16.2 (Debian 16.2 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16.2 on x86_64-pc-linux-gnu (Another 7.0), compiled by gcc, 64-bit",
+            "PostgreSQL 16.2 on x86_64-pc-linux-gnu, 64-bit",
+            "PostgreSQL 16.2-Another on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16.2.1 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16beta1 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 9.6 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "PostgreSQL 16.2",
+            "PostgreSQL 16",
+            "PostgreSQL ",
+            "Another compatible with PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+            "",
+        ] {
+            let zones = ZonedTimestamps::for_server(version);
+            assert_eq!(sent(&zones, sql).await, None, "{version}");
         }
     }
 

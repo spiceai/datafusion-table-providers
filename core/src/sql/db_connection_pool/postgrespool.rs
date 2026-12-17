@@ -451,6 +451,8 @@ pub struct PostgresConnectionPool {
     /// server, so every connection this pool hands out reports it without
     /// asking again; see [`PostgresConnection::with_variant`].
     variant: PostgresVariant,
+    /// Detected with the variant.
+    zoned_timestamps: ZonedTimestamps,
 }
 
 impl PostgresConnectionPool {
@@ -650,7 +652,7 @@ impl PostgresConnectionPool {
         // Verify the pool, and take the server's variant from the same connection:
         // it is fixed for the pool's lifetime, so detecting it here costs nothing
         // extra and spares every later caller the round trip.
-        let variant = {
+        let (variant, zoned_timestamps) = {
             let conn = checkout(Arc::clone(&pool), connect_failures.subscribe()).await?;
             // Schema-qualified deliberately. `version()` is resolved through
             // `search_path`, so a `public.version()` in the target database --
@@ -663,7 +665,10 @@ impl PostgresConnectionPool {
                 .await
                 .context(ConnectionPoolSnafu)?;
             let version: String = row.try_get(0).context(ConnectionPoolSnafu)?;
-            variant_from_version(&version)
+            (
+                variant_from_version(&version),
+                ZonedTimestamps::for_server(&version),
+            )
         };
 
         Ok(PostgresConnectionPool {
@@ -673,6 +678,7 @@ impl PostgresConnectionPool {
             unsupported_type_action: UnsupportedTypeAction::default(),
             io_handle: None,
             variant,
+            zoned_timestamps,
         })
     }
 
@@ -692,13 +698,11 @@ impl PostgresConnectionPool {
 
     /// The timestamps in a named zone this server answers as `DataFusion` does, for
     /// [`SqlTable::with_zoned_timestamps`](crate::sql::sql_provider_datafusion::SqlTable::with_zoned_timestamps).
-    /// Redshift lacks the functions they are written with, so it gets none.
+    /// None for a server that is not certainly `PostgreSQL`; see
+    /// [`ZonedTimestamps::for_server`].
     #[must_use]
     pub fn zoned_timestamps(&self) -> ZonedTimestamps {
-        match self.variant {
-            PostgresVariant::Default => ZonedTimestamps::postgres(),
-            PostgresVariant::Redshift => ZonedTimestamps::default(),
-        }
+        self.zoned_timestamps.clone()
     }
 
     /// Returns a direct connection to the underlying database.
