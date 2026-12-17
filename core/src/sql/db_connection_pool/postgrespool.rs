@@ -1,4 +1,13 @@
-use std::{collections::HashMap, path::Path, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use crate::{
     util::{self, ns_lookup::verify_ns_lookup_and_tcp_connect},
@@ -11,8 +20,12 @@ use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use snafu::{prelude::*, ResultExt};
-use tokio::{runtime::Handle, sync::broadcast};
-use tokio_postgres;
+use tokio::{
+    runtime::Handle,
+    sync::{watch, Mutex},
+    time::{sleep, timeout},
+};
+use tokio_postgres::{self, error::SqlState};
 
 use super::{
     runtime::run_async_with_tokio, DbConnectionPool, PasswordProvider, StaticPasswordProvider,
@@ -48,6 +61,12 @@ pub enum Error {
     /// attempt fails instead of after the pool's connection timeout.
     #[snafu(display("PostgreSQL connection failed: {message}. Ensure the PostgreSQL server is running and reachable."))]
     ConnectionAttemptFailed { message: String },
+
+    /// No pooled connection became available within the pool's connection timeout, and
+    /// the server refused to open another one because it has no connection slot free.
+    /// A larger pool would make that worse, so this is not [`Self::ConnectionPoolTimedOut`].
+    #[snafu(display("PostgreSQL connection failed: timed out waiting for a connection while the server refused new ones ({message}). Reduce concurrent queries or the connection pool size, or raise the server's connection limit."))]
+    NoConnectionSlot { message: String },
 
     #[snafu(display(
         "Invalid parameter: {parameter_name}. Ensure the parameter name is correct."
@@ -131,6 +150,15 @@ fn describe_connect_failure(e: &ConnectionManagerError) -> String {
     message
 }
 
+/// Whether the server is up and refuses the connection only because it, the database or
+/// the role is at its connection limit (SQLSTATE 53300, `too_many_connections`).
+fn is_out_of_slots(e: &ConnectionManagerError) -> bool {
+    matches!(
+        e,
+        ConnectionManagerError::Postgres(e) if e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS)
+    )
+}
+
 impl std::fmt::Display for ConnectionManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -167,13 +195,48 @@ pub struct ConnectionManager {
     config: Config,
     tls: MakeTlsConnector,
     password_provider: Option<Arc<dyn PasswordProvider>>,
-    /// Announces every failed attempt to open a connection, so a checkout waiting for
-    /// one can fail at once rather than wait out the pool's connection timeout.
-    connect_failures: broadcast::Sender<Arc<str>>,
+    /// How long a checkout waits for a connection.
+    connection_timeout: Duration,
+    /// Tells every failed attempt to open a connection, so a checkout waiting for one can
+    /// fail at once rather than wait out the pool's connection timeout. Every waiting
+    /// checkout holds a receiver, so this also tells whether any is left.
+    connect_failures: watch::Sender<ConnectFailures>,
+    /// The attempts on a server without a free connection slot take turns to wait for
+    /// `slot_retry_delay` before they ask it again.
+    slot_retry_turn: Mutex<()>,
+    /// In milliseconds.
+    slot_retry_delay: AtomicU64,
 }
 
-/// Failures are only a wake-up signal; a lagging receiver still sees that one happened.
-const CONNECT_FAILURE_CHANNEL_CAPACITY: usize = 16;
+/// What the waiting checkouts need to know about attempts that did not succeed. They
+/// compare the counts with those they started with.
+#[derive(Clone, Debug, Default)]
+struct ConnectFailures {
+    /// Attempts that failed. Every checkout that waits meanwhile fails with the cause.
+    failed: u64,
+    cause: Arc<str>,
+    /// When and how the server last refused a connection for want of a slot, until it
+    /// opens one again. The attempt goes on and no checkout fails; this is the cause to
+    /// report if one times out.
+    refusal: Option<(Instant, Arc<str>)>,
+    /// Errors that bb8 gave to [`PostgresErrorSink`]. It does so when it has stopped
+    /// counting a failed attempt. It starts none for a checkout that arrives while the
+    /// attempt still counts, so such a checkout has to start again.
+    ended: u64,
+}
+
+/// bb8's default.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The delay in milliseconds before a pool asks a server without a free connection slot
+/// again. It doubles every time up to the maximum, which bounds how long a free slot goes
+/// unnoticed, and starts over once the server answers in another way.
+const MIN_SLOT_RETRY_DELAY: u64 = 100;
+const MAX_SLOT_RETRY_DELAY: u64 = 1000;
+
+/// A refusal that is older than this is not why a checkout times out. The pool asks every
+/// second, so the server has stopped answering.
+const MAX_REFUSAL_AGE: Duration = Duration::from_secs(3);
 
 impl ConnectionManager {
     fn new(config: Config, tls: MakeTlsConnector) -> Self {
@@ -181,13 +244,86 @@ impl ConnectionManager {
             config,
             tls,
             password_provider: None,
-            connect_failures: broadcast::channel(CONNECT_FAILURE_CHANNEL_CAPACITY).0,
+            connection_timeout: CONNECTION_TIMEOUT,
+            connect_failures: watch::Sender::default(),
+            slot_retry_turn: Mutex::new(()),
+            slot_retry_delay: AtomicU64::new(MIN_SLOT_RETRY_DELAY),
         }
     }
 
     fn with_password_provider(mut self, provider: Arc<dyn PasswordProvider>) -> Self {
         self.password_provider = Some(provider);
         self
+    }
+
+    /// One attempt to open a connection.
+    async fn open(&self) -> std::result::Result<tokio_postgres::Client, ConnectionManagerError> {
+        let (client, connection) = if let Some(provider) = &self.password_provider {
+            let password = provider
+                .get_password()
+                .await
+                .map_err(ConnectionManagerError::PasswordProvider)?;
+            let mut config = self.config.clone();
+            config.password(password.expose_secret());
+            config.connect(self.tls.clone()).await?
+        } else {
+            self.config.connect(self.tls.clone()).await?
+        };
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::debug!("postgres connection error: {e}");
+            }
+        });
+
+        configure_session(&client).await?;
+
+        Ok(client)
+    }
+
+    /// Goes on asking a server that has no connection slot free, until it opens a
+    /// connection, fails in another way, or no checkout is waiting any more.
+    ///
+    /// The pool asks once per delay, however many queries wait, because a full server
+    /// starts a process for every connection it refuses.
+    async fn wait_for_slot(
+        &self,
+        mut refusal: ConnectionManagerError,
+    ) -> std::result::Result<tokio_postgres::Client, ConnectionManagerError> {
+        loop {
+            self.connect_failures.send_modify(|failures| {
+                let message = describe_connect_failure(&refusal);
+                failures.refusal = Some((Instant::now(), message.into()));
+            });
+            // At least one delay, even if the checkouts leave. bb8 starts no attempt for the
+            // next one while this one counts, so short waits in a row do not each ask the
+            // server.
+            refusal = loop {
+                self.slot_retry_turn().await;
+                let attempt = timeout(self.connection_timeout, self.open());
+                tokio::select! {
+                    biased;
+                    // No checkout is left, and the slot is for someone else.
+                    () = self.connect_failures.closed() => return Err(refusal),
+                    result = attempt => match result {
+                        Ok(Err(e)) if is_out_of_slots(&e) => break e,
+                        Ok(result) => return result,
+                        // An attempt that hangs is of no use to the checkouts it was for, and
+                        // bb8 would go on counting it as the one for the next checkout.
+                        Err(_) => {}
+                    },
+                }
+            };
+        }
+    }
+
+    /// Waits until this pool may ask a server without a free connection slot again. The
+    /// turn is over before the attempt, so one that the network holds up delays no other.
+    async fn slot_retry_turn(&self) {
+        let _turn = self.slot_retry_turn.lock().await;
+        let delay = self.slot_retry_delay.load(Ordering::Relaxed);
+        self.slot_retry_delay
+            .store((delay * 2).min(MAX_SLOT_RETRY_DELAY), Ordering::Relaxed);
+        sleep(Duration::from_millis(delay)).await;
     }
 }
 
@@ -270,35 +406,23 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<tokio_postgres::Client, ConnectionManagerError> {
-        let result: std::result::Result<tokio_postgres::Client, ConnectionManagerError> = async {
-            let (client, connection) = if let Some(provider) = &self.password_provider {
-                let password = provider
-                    .get_password()
-                    .await
-                    .map_err(ConnectionManagerError::PasswordProvider)?;
-                let mut config = self.config.clone();
-                config.password(password.expose_secret());
-                config.connect(self.tls.clone()).await?
-            } else {
-                self.config.connect(self.tls.clone()).await?
-            };
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    tracing::debug!("postgres connection error: {e}");
-                }
-            });
-
-            configure_session(&client).await?;
-
-            Ok(client)
+        let result = match self.open().await {
+            Err(e) if is_out_of_slots(&e) => self.wait_for_slot(e).await,
+            result => result,
+        };
+        if matches!(&result, Err(e) if is_out_of_slots(e)) {
+            return result;
         }
-        .await;
-        if let Err(e) = &result {
-            // No receiver just means no checkout is waiting on this attempt.
-            let _ = self
-                .connect_failures
-                .send(Arc::from(describe_connect_failure(e)));
-        }
+        self.slot_retry_delay
+            .store(MIN_SLOT_RETRY_DELAY, Ordering::Relaxed);
+        self.connect_failures.send_if_modified(|failures| {
+            failures.refusal = None;
+            if let Err(e) = &result {
+                failures.failed += 1;
+                failures.cause = describe_connect_failure(e).into();
+            }
+            result.is_err()
+        });
         result
     }
 
@@ -318,7 +442,7 @@ impl bb8::ManageConnection for ConnectionManager {
 #[derive(Debug)]
 pub struct PostgresConnectionPool {
     pool: Arc<bb8::Pool<ConnectionManager>>,
-    connect_failures: broadcast::Sender<Arc<str>>,
+    connect_failures: watch::Sender<ConnectFailures>,
     join_push_down: JoinPushDown,
     unsupported_type_action: UnsupportedTypeAction,
     io_handle: Option<Handle>,
@@ -489,7 +613,9 @@ impl PostgresConnectionPool {
             manager = manager.with_password_provider(provider);
         }
         let connect_failures = manager.connect_failures.clone();
-        let error_sink = PostgresErrorSink::new();
+        let error_sink = PostgresErrorSink {
+            connect_failures: connect_failures.clone(),
+        };
 
         let mut connection_pool_size = 10; // The BB8 default is 10
         if let Some(pg_pool_size) = params
@@ -518,16 +644,13 @@ impl PostgresConnectionPool {
             pool_builder = pool_builder.min_idle(Some(min_idle));
         }
 
-        let pool = pool_builder
-            .build(manager)
-            .await
-            .map_err(map_pool_build_error)?;
+        let pool = Arc::new(build_pool(pool_builder, manager).await?);
 
         // Verify the pool, and take the server's variant from the same connection:
         // it is fixed for the pool's lifetime, so detecting it here costs nothing
         // extra and spares every later caller the round trip.
         let variant = {
-            let conn = pool.get().await.map_err(map_pool_run_error)?;
+            let conn = checkout(Arc::clone(&pool), connect_failures.subscribe()).await?;
             // Schema-qualified deliberately. `version()` is resolved through
             // `search_path`, so a `public.version()` in the target database --
             // which a user may define for any reason -- would decide how this
@@ -543,7 +666,7 @@ impl PostgresConnectionPool {
         };
 
         Ok(PostgresConnectionPool {
-            pool: Arc::new(pool),
+            pool,
             connect_failures,
             join_push_down,
             unsupported_type_action: UnsupportedTypeAction::default(),
@@ -677,47 +800,98 @@ fn map_pool_build_error(e: ConnectionManagerError) -> Error {
 /// checkout that finds no usable connection starts an attempt of its own and
 /// [`checkout`] returns that attempt's error. Nothing waits on a retry once the
 /// server is back either: the next checkout opens a connection.
+///
+/// A server that is up but has no connection slot free is the exception, and
+/// [`ConnectionManager`] itself asks it again while a checkout waits.
 fn pool_builder(max_size: u32) -> bb8::Builder<ConnectionManager> {
     bb8::Pool::builder()
         .max_size(max_size)
         .retry_connection(false)
 }
 
-/// Checks a connection out of the pool, failing as soon as an attempt to open a new
-/// connection fails.
+/// Builds the pool and opens its minimum of idle connections, within the same time as a
+/// checkout has.
 ///
-/// bb8 opens connections in background tasks and retries a failed attempt until its
-/// connection timeout, sending each error to the error sink, never to the waiting
-/// checkout. With the server down, every checkout that finds no usable idle
-/// connection would wait the whole timeout (30 s by default) and then report only
-/// `TimedOut`. A checkout that an idle or newly opened connection satisfies is
-/// unaffected; only a failed connection attempt during the wait ends it early.
+/// [`test_connection`] has just closed a connection whose slot the server may not have
+/// freed yet, or may have given to another client. So the build counts as a waiting
+/// checkout, which makes these connections wait for a slot as well.
+async fn build_pool(
+    builder: bb8::Builder<ConnectionManager>,
+    manager: ConnectionManager,
+) -> Result<bb8::Pool<ConnectionManager>> {
+    let timeout = manager.connection_timeout;
+    let failures = manager.connect_failures.subscribe();
+    let build = builder.connection_timeout(timeout).build(manager);
+    match tokio::time::timeout(timeout, build).await {
+        Ok(pool) => pool.map_err(map_pool_build_error),
+        Err(_) => Err(pool_timeout_error(&failures.borrow())),
+    }
+}
+
+/// Checks a connection out of the pool, failing as soon as an attempt to open a new
+/// connection fails, unless the server only has no connection slot free.
+///
+/// bb8 opens connections in background tasks and sends the error of a failed attempt to
+/// the error sink, never to the waiting checkout. With the server down, every checkout
+/// that finds no usable idle connection would wait the whole timeout (30 s by default)
+/// and then report only `TimedOut`. A checkout that an idle or newly opened connection
+/// satisfies is unaffected; only a failed connection attempt during the wait ends it early.
+///
+/// A server without a free slot (SQLSTATE 53300) is up, and the wait can end in two ways:
+/// a query returns one of the pool's connections, or a slot comes free and the attempt,
+/// which keeps asking, gets it. So the checkout keeps its place in bb8's queue until the
+/// pool's connection timeout, and then reports the refusal. That holds for a pool with
+/// nothing open too: another pool or client frees the slot it needs, and whether the pool
+/// still has a connection open depends on idle and lifetime limits the query cannot see.
 ///
 /// `failures` must be subscribed before the checkout starts, so an attempt the
 /// checkout itself triggers cannot fail unseen.
 async fn checkout(
     pool: Arc<bb8::Pool<ConnectionManager>>,
-    mut failures: broadcast::Receiver<Arc<str>>,
+    mut failures: watch::Receiver<ConnectFailures>,
 ) -> Result<bb8::PooledConnection<'static, ConnectionManager>> {
+    let started = Instant::now();
+    let ConnectFailures {
+        failed, mut ended, ..
+    } = *failures.borrow_and_update();
     let get = pool.get_owned();
     tokio::pin!(get);
     loop {
         tokio::select! {
             biased;
-            conn = &mut get => return conn.map_err(map_pool_run_error),
-            failure = failures.recv() => match failure {
-                Ok(message) => {
+            conn = &mut get => return conn.map_err(|e| match e {
+                bb8::RunError::TimedOut => pool_timeout_error(&failures.borrow()),
+                e => map_pool_run_error(e),
+            }),
+            changed = failures.changed() => {
+                if changed.is_err() {
+                    return get.await.map_err(map_pool_run_error);
+                }
+                let now = failures.borrow_and_update().clone();
+                if now.failed > failed {
                     return Err(Error::ConnectionAttemptFailed {
-                        message: message.to_string(),
-                    })
+                        message: now.cause.to_string(),
+                    });
                 }
-                // Missed failures are still failures; the next `recv` returns one.
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => {
-                    return get.await.map_err(map_pool_run_error)
+                // bb8 starts an attempt for the new `get` unless enough are pending. Only a
+                // checkout that has just started can be without an attempt. An older one
+                // keeps its place in the queue and its deadline, which would start again.
+                if now.ended > ended && started.elapsed() < Duration::from_secs(1) {
+                    ended = now.ended;
+                    get.set(pool.get_owned());
                 }
-            },
+            }
         }
+    }
+}
+
+/// Why no connection became available in time, as far as the server has said.
+fn pool_timeout_error(failures: &ConnectFailures) -> Error {
+    match &failures.refusal {
+        Some((at, refusal)) if at.elapsed() < MAX_REFUSAL_AGE => Error::NoConnectionSlot {
+            message: refusal.to_string(),
+        },
+        _ => Error::ConnectionPoolTimedOut,
     }
 }
 
@@ -797,26 +971,22 @@ fn parse_certs(buf: &[u8]) -> Result<Vec<Certificate>> {
         .context(FailedToLoadCertSnafu)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PostgresErrorSink {}
-
-impl PostgresErrorSink {
-    pub fn new() -> Self {
-        PostgresErrorSink {}
-    }
+/// Receives the errors that bb8 returns to no checkout. The error that ended an attempt to
+/// open a connection arrives once bb8 has stopped counting that attempt as pending.
+#[derive(Debug, Clone)]
+struct PostgresErrorSink {
+    connect_failures: watch::Sender<ConnectFailures>,
 }
 
-impl<E> ErrorSink<E> for PostgresErrorSink
-where
-    E: std::fmt::Debug,
-    E: std::fmt::Display,
-{
-    fn sink(&self, error: E) {
-        tracing::debug!("Postgres Pool Error: {}", error);
+impl ErrorSink<ConnectionManagerError> for PostgresErrorSink {
+    fn sink(&self, error: ConnectionManagerError) {
+        tracing::debug!("Postgres Pool Error: {error}");
+        self.connect_failures
+            .send_modify(|failures| failures.ended += 1);
     }
 
-    fn boxed_clone(&self) -> Box<dyn ErrorSink<E>> {
-        Box::new(*self)
+    fn boxed_clone(&self) -> Box<dyn ErrorSink<ConnectionManagerError>> {
+        Box::new(self.clone())
     }
 }
 
@@ -862,6 +1032,8 @@ impl
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
+    use std::pin::pin;
+    use std::sync::atomic::Ordering::SeqCst;
 
     const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
 MIICmjCCAYICCQDlGISlKYLQgzANBgkqhkiG9w0BAQsFADAPMQ0wCwYDVQQDDAR0\n\
@@ -997,6 +1169,516 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             slowest < std::time::Duration::from_secs(1),
             "the slowest of 12 checkouts took {slowest:?}; a checkout waited for a retry backoff"
         );
+    }
+
+    /// A server that speaks just enough of the PostgreSQL protocol to open or refuse a
+    /// connection, so that these tests need no PostgreSQL. `connection_slots.rs` in the
+    /// integration tests checks the same behavior against a real one.
+    struct StubServer {
+        port: u16,
+        /// How many connections may be open at once.
+        slots: std::sync::atomic::AtomicUsize,
+        open: std::sync::atomic::AtomicUsize,
+        /// How many connections were asked for.
+        attempts: std::sync::atomic::AtomicUsize,
+        /// The error for a connection there is no slot for.
+        refusal: (&'static str, &'static str),
+        /// How long the server takes to answer, in milliseconds.
+        latency: AtomicU64,
+        /// How many of the next connections to leave unanswered until `resume`.
+        stalls: std::sync::atomic::AtomicUsize,
+        resume: tokio::sync::Notify,
+        listener: tokio::task::JoinHandle<()>,
+    }
+
+    const FULL: (&str, &str) = ("53300", "sorry, too many clients already");
+
+    impl StubServer {
+        async fn start(slots: usize, refusal: (&'static str, &'static str)) -> Arc<Self> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind an ephemeral port");
+            let port = listener.local_addr().expect("local address").port();
+            Arc::new_cyclic(|server: &std::sync::Weak<Self>| Self {
+                port,
+                slots: slots.into(),
+                open: 0.into(),
+                attempts: 0.into(),
+                refusal,
+                latency: 0.into(),
+                stalls: 0.into(),
+                resume: tokio::sync::Notify::new(),
+                listener: tokio::spawn({
+                    let server = server.clone();
+                    async move {
+                        while let Ok((socket, _)) = listener.accept().await {
+                            let Some(server) = server.upgrade() else {
+                                return;
+                            };
+                            tokio::spawn(async move { server.serve(socket).await });
+                        }
+                    }
+                }),
+            })
+        }
+
+        /// One connection. An error is the client hanging up.
+        async fn serve(&self, mut socket: tokio::net::TcpStream) -> std::io::Result<()> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            const READY: &[u8] = b"Z\0\0\0\x05I";
+            let startup = socket.read_u32().await? as usize;
+            socket.read_exact(&mut vec![0; startup - 4]).await?;
+            self.attempts.fetch_add(1, SeqCst);
+            let stall = self
+                .stalls
+                .fetch_update(SeqCst, SeqCst, |stalls| stalls.checked_sub(1));
+            if stall.is_ok() {
+                self.resume.notified().await;
+            }
+            sleep(Duration::from_millis(self.latency.load(SeqCst))).await;
+            let slot = self.open.fetch_update(SeqCst, SeqCst, |open| {
+                (open < self.slots.load(SeqCst)).then_some(open + 1)
+            });
+            if slot.is_err() {
+                let (code, message) = self.refusal;
+                let fields = format!("SFATAL\0VFATAL\0C{code}\0M{message}\0\0");
+                socket.write_u8(b'E').await?;
+                socket.write_u32(fields.len() as u32 + 4).await?;
+                return socket.write_all(fields.as_bytes()).await;
+            }
+            let result = async {
+                socket.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
+                socket.write_all(READY).await?;
+                // Every message is a simple query: the session's `SET`s or a validity check.
+                loop {
+                    if socket.read_u8().await? != b'Q' {
+                        return Ok(());
+                    }
+                    let length = socket.read_u32().await? as usize;
+                    socket.read_exact(&mut vec![0; length - 4]).await?;
+                    socket.write_all(b"C\0\0\0\x08SET\0").await?;
+                    socket.write_all(READY).await?;
+                }
+            }
+            .await;
+            self.open.fetch_sub(1, SeqCst);
+            result
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(SeqCst)
+        }
+
+        async fn until(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+            let met = async {
+                while !condition(self) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), met).await.expect(what);
+        }
+
+        /// Frees a slot after the first refusal.
+        async fn free_a_slot_after_a_refusal(&self) {
+            self.until("an attempt", |server| server.attempts() > 0)
+                .await;
+            sleep(Duration::from_millis(50)).await;
+            self.slots.store(1, SeqCst);
+        }
+
+        /// Leaves the attempt after the first `answered` ones without an answer, and
+        /// returns once it is made.
+        async fn stall_after(&self, answered: usize) {
+            self.until("the first attempts", |server| server.attempts() >= answered)
+                .await;
+            self.stalls.store(1, SeqCst);
+            self.until("another attempt", |server| server.stalls.load(SeqCst) == 0)
+                .await;
+        }
+
+        fn manager(&self) -> ConnectionManager {
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(self.port)
+                .user("postgres")
+                .ssl_mode(tokio_postgres::config::SslMode::Disable);
+            let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
+            ConnectionManager::new(config, tls)
+        }
+
+        fn pool(&self, max_size: u32, timeout: Duration) -> TestPool {
+            TestPool::new(self.manager(), max_size, timeout)
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestPool {
+        pool: Arc<bb8::Pool<ConnectionManager>>,
+        failures: watch::Sender<ConnectFailures>,
+    }
+
+    impl TestPool {
+        fn new(mut manager: ConnectionManager, max_size: u32, timeout: Duration) -> Self {
+            manager.connection_timeout = timeout;
+            let failures = manager.connect_failures.clone();
+            let pool = pool_builder(max_size)
+                .connection_timeout(timeout)
+                .error_sink(Box::new(PostgresErrorSink {
+                    connect_failures: failures.clone(),
+                }))
+                .build_unchecked(manager);
+            Self {
+                pool: Arc::new(pool),
+                failures,
+            }
+        }
+
+        async fn checkout(&self) -> Result<bb8::PooledConnection<'static, ConnectionManager>> {
+            checkout(Arc::clone(&self.pool), self.failures.subscribe()).await
+        }
+    }
+
+    const NO_SLOT: &str = "PostgreSQL connection failed: timed out waiting for a connection while the server refused new ones (db error: FATAL: sorry, too many clients already). Reduce concurrent queries or the connection pool size, or raise the server's connection limit.";
+
+    /// Eight queries on a pool of five, on a server with three slots: five queries wait.
+    #[tokio::test]
+    async fn checkouts_wait_for_a_pooled_connection_when_the_server_is_full() {
+        let server = StubServer::start(3, FULL).await;
+        let pool = server.pool(5, Duration::from_secs(30));
+        let mut queries = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            queries.spawn(async move {
+                let conn = pool.checkout().await?;
+                sleep(Duration::from_millis(200)).await;
+                drop(conn);
+                Ok::<_, Error>(())
+            });
+        }
+        let results = queries.join_all().await;
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(pool.pool.state().connections, 3);
+    }
+
+    /// The pool's own connection stays busy, or it has none, and another client frees a slot.
+    #[tokio::test]
+    async fn a_waiting_checkout_takes_a_slot_that_comes_free() {
+        for own in [0, 1] {
+            let server = StubServer::start(own, FULL).await;
+            let pool = server.pool(3, Duration::from_secs(30));
+            let mut busy = Vec::new();
+            for _ in 0..own {
+                busy.push(pool.checkout().await.expect("a slot is free"));
+            }
+            let mut waiting = pin!(pool.checkout());
+            timeout(Duration::from_millis(500), &mut waiting)
+                .await
+                .expect_err("the checkout must wait while no slot is free");
+            server.slots.store(own + 1, SeqCst);
+            timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the pool must ask the server again")
+                .expect("a slot is free");
+        }
+    }
+
+    /// Time is all that a full server needs; every other answer is final.
+    #[tokio::test]
+    async fn only_a_full_server_is_worth_waiting_for() {
+        let timeout = Duration::from_secs(1);
+        for (refusal, own, expected) in [
+            (FULL, 0, NO_SLOT),
+            (FULL, 1, NO_SLOT),
+            (("57P03", "the database system is starting up"), 1, "PostgreSQL connection failed: db error: FATAL: the database system is starting up. Ensure the PostgreSQL server is running and reachable."),
+            (("28P01", "password authentication failed"), 1, "PostgreSQL connection failed: db error: FATAL: password authentication failed. Ensure the PostgreSQL server is running and reachable."),
+            // The same words with another SQLSTATE: the code decides.
+            (("53400", FULL.1), 1, "PostgreSQL connection failed: db error: FATAL: sorry, too many clients already. Ensure the PostgreSQL server is running and reachable."),
+        ] {
+            let server = StubServer::start(own, refusal).await;
+            let pool = server.pool(3, timeout);
+            let mut busy = Vec::new();
+            for _ in 0..own {
+                busy.push(pool.checkout().await.expect("a slot is free"));
+            }
+            let started = Instant::now();
+            let error = pool.checkout().await.err().expect("there is no slot");
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                started.elapsed() >= timeout,
+                refusal == FULL,
+                "{refusal:?} with {own} connections open: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// However many queries wait, the pool asks a full server about once a second, also if
+    /// the server takes its time to refuse.
+    #[tokio::test]
+    async fn waiting_checkouts_do_not_flood_a_full_server() {
+        for latency in [0, 500] {
+            let server = StubServer::start(0, FULL).await;
+            server.latency.store(latency, SeqCst);
+            let pool = server.pool(10, Duration::from_secs(3));
+            let mut waiting = tokio::task::JoinSet::new();
+            for _ in 0..100 {
+                let pool = pool.clone();
+                waiting.spawn(async move { pool.checkout().await.err().map(|e| e.to_string()) });
+            }
+            for error in waiting.join_all().await {
+                assert_eq!(error.as_deref(), Some(NO_SLOT));
+            }
+            // One for each connection the pool has room for, and then 0.1, 0.3, 0.7, 1.5
+            // and 2.5 s after the first refusal.
+            let attempts = server.attempts();
+            assert!(
+                (14..=15).contains(&attempts),
+                "{attempts} attempts on a server that answers after {latency} ms"
+            );
+        }
+    }
+
+    /// A pool whose queries have all been served leaves the next free slot to others.
+    #[tokio::test]
+    async fn a_pool_stops_asking_once_no_checkout_waits() {
+        let server = StubServer::start(1, FULL).await;
+        let pool = server.pool(3, Duration::from_secs(30));
+        let busy = pool.checkout().await.expect("a slot is free");
+        let mut waiting = pin!(pool.checkout());
+        timeout(Duration::from_millis(250), &mut waiting)
+            .await
+            .expect_err("the checkout must wait while no slot is free");
+        drop(busy);
+        let served = waiting.await.expect("the returned connection");
+        server.slots.store(3, SeqCst);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(pool.pool.state().connections, 1);
+        drop(served);
+    }
+
+    /// The same, when the server opens the connection just after the last checkout left.
+    #[tokio::test]
+    async fn a_pool_gives_up_a_connection_that_comes_too_late() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(3, Duration::from_secs(30));
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await.map(drop) }
+        });
+        server.stall_after(1).await;
+        waiting.abort();
+        let _ = waiting.await;
+        server.slots.store(1, SeqCst);
+        server.resume.notify_one();
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(server.open.load(SeqCst), 0);
+        assert_eq!(pool.pool.state().connections, 0);
+        let opened = pool.checkout().await;
+        assert!(opened.is_ok(), "the next checkout: {opened:?}");
+    }
+
+    /// An attempt that hangs is given up after the pool's timeout. bb8 would count it as
+    /// the attempt for the next checkout, which would then wait for it in vain.
+    #[tokio::test]
+    async fn a_checkout_is_not_left_to_an_attempt_that_hangs() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(3, Duration::from_millis(700));
+        let (timed_out, ()) = tokio::join!(pool.checkout(), server.stall_after(1));
+        assert_eq!(timed_out.expect_err("no slot").to_string(), NO_SLOT);
+        server.slots.store(1, SeqCst);
+        let opened = pool.checkout().await;
+        assert!(opened.is_ok(), "the next checkout: {opened:?}");
+    }
+
+    /// Checkouts that each wait for a moment, one after another, do not each ask the
+    /// server for a connection.
+    #[tokio::test]
+    async fn short_waits_in_a_row_do_not_flood_a_full_server() {
+        let server = StubServer::start(1, FULL).await;
+        let pool = server.pool(3, Duration::from_secs(30));
+        let mut conn = pool.checkout().await.expect("the only slot");
+        let started = Instant::now();
+        let mut waits = 0;
+        while started.elapsed() < Duration::from_secs(1) {
+            let (next, ()) = tokio::join!(pool.checkout(), async {
+                sleep(Duration::from_millis(5)).await;
+                drop(conn);
+            });
+            conn = next.expect("the connection that was returned");
+            waits += 1;
+            // Nobody waits for a moment.
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(waits > 25, "{waits} waits");
+        // One to open the connection, and at most one more every 0.1 s.
+        let attempts = server.attempts();
+        assert!((3..=13).contains(&attempts), "{attempts} attempts");
+    }
+
+    /// A checkout that times out because the pool is used up does not blame the server
+    /// for a refusal that it has since made good.
+    #[tokio::test]
+    async fn a_refusal_is_not_the_cause_once_the_server_opens_a_connection() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(1, Duration::from_secs(1));
+        let (first, second, ()) = tokio::join!(
+            async {
+                let conn = pool.checkout().await;
+                sleep(Duration::from_secs(2)).await;
+                conn.map(drop)
+            },
+            async {
+                sleep(Duration::from_millis(20)).await;
+                pool.checkout().await.map(drop)
+            },
+            server.free_a_slot_after_a_refusal(),
+        );
+        assert!(first.is_ok(), "{first:?}");
+        let second = second.expect_err("the pool's only connection is in use");
+        assert!(matches!(second, Error::ConnectionPoolTimedOut), "{second}");
+    }
+
+    /// Nor does it once the server has stopped answering.
+    #[tokio::test]
+    async fn a_refusal_is_not_the_cause_once_the_server_stops_answering() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(1, MAX_REFUSAL_AGE + Duration::from_millis(500));
+        let (timed_out, ()) = tokio::join!(pool.checkout(), async {
+            server.stall_after(1).await;
+            server.stalls.store(usize::MAX, SeqCst);
+        });
+        let error = timed_out.expect_err("no connection");
+        assert!(matches!(error, Error::ConnectionPoolTimedOut), "{error}");
+    }
+
+    /// An attempt that the network holds up delays no other.
+    #[tokio::test]
+    async fn an_attempt_that_hangs_does_not_stop_the_others() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(3, Duration::from_secs(30));
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let pool = pool.clone();
+            waiting.spawn(async move { pool.checkout().await.map(drop) });
+        }
+        // Both are refused, and then one of them hangs.
+        server.stall_after(2).await;
+        server.slots.store(3, SeqCst);
+        let served = timeout(Duration::from_secs(5), waiting.join_all())
+            .await
+            .expect("the other attempt must go on");
+        assert!(served.iter().all(Result::is_ok), "{served:?}");
+    }
+
+    /// A pool with a minimum of idle connections opens them before it is used. That waits
+    /// for a slot too, and no longer than a checkout, even if an attempt hangs.
+    #[tokio::test]
+    async fn a_pool_being_built_waits_for_a_slot_until_the_timeout() {
+        let timeout = Duration::from_secs(1);
+        let timed_out = Error::ConnectionPoolTimedOut.to_string();
+        for (free_slots, expected) in [
+            (2, None),
+            (0, Some(NO_SLOT)),
+            // The third attempt gets the slot, and the fourth hangs.
+            (1, Some(timed_out.as_str())),
+        ] {
+            let server = StubServer::start(0, FULL).await;
+            let builder = pool_builder(3).min_idle(Some(2));
+            let started = Instant::now();
+            let mut manager = server.manager();
+            manager.connection_timeout = timeout;
+            let (pool, ()) = tokio::join!(build_pool(builder, manager), async {
+                server
+                    .until("two attempts", |server| server.attempts() == 2)
+                    .await;
+                server.slots.store(free_slots, SeqCst);
+                if free_slots == 1 {
+                    server.stall_after(3).await;
+                }
+            });
+            let elapsed = started.elapsed();
+            assert_eq!(pool.err().map(|e| e.to_string()).as_deref(), expected);
+            assert_eq!(elapsed >= timeout, expected.is_some(), "{elapsed:?}");
+            assert!(elapsed < timeout + timeout / 5, "{elapsed:?}");
+            server
+                .until("no connection left", |server| server.open.load(SeqCst) == 0)
+                .await;
+        }
+    }
+
+    /// Waiting for a slot ends as soon as the server is found to be down.
+    #[tokio::test]
+    async fn checkouts_waiting_for_a_slot_fail_fast_once_the_server_is_down() {
+        let server = StubServer::start(0, FULL).await;
+        let pool = server.pool(3, Duration::from_secs(30));
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let pool = pool.clone();
+            waiting.spawn(async move { pool.checkout().await.err() });
+        }
+        sleep(Duration::from_millis(500)).await;
+        assert!(waiting.try_join_next().is_none(), "they must wait");
+        server.listener.abort();
+        let stopped = Instant::now();
+        for error in waiting.join_all().await {
+            let error = error.expect("there is no server");
+            assert!(
+                matches!(&error, Error::ConnectionAttemptFailed { message } if message.contains("Connection refused")),
+                "{error}"
+            );
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "the checkouts failed {:?} after the server stopped",
+            stopped.elapsed()
+        );
+    }
+
+    /// A query that fails and is run again at once can arrive before bb8 has stopped
+    /// counting the failed attempt. It must fail fast too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_checkout_that_follows_a_failed_one_at_once_fails_fast() {
+        /// Fails every attempt before it reaches the network.
+        #[derive(Debug)]
+        struct NoPassword;
+
+        #[async_trait]
+        impl PasswordProvider for NoPassword {
+            async fn get_password(
+                &self,
+            ) -> std::result::Result<SecretString, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err("no password".into())
+            }
+        }
+
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let tls = MakeTlsConnector::new(TlsConnector::new().expect("TLS connector"));
+            let manager = ConnectionManager::new(Config::new(), tls)
+                .with_password_provider(Arc::new(NoPassword));
+            let pool = TestPool::new(manager, 10, Duration::from_secs(2));
+            clients.spawn(async move {
+                let mut timed_out = 0;
+                for _ in 0..5000 {
+                    // On a task of its own, as the IO runtime runs it.
+                    let pool = pool.clone();
+                    let result = tokio::spawn(async move { pool.checkout().await.map(drop) })
+                        .await
+                        .expect("the checkout to finish");
+                    match result.expect_err("no attempt succeeds") {
+                        Error::ConnectionAttemptFailed { .. } => {}
+                        Error::ConnectionPoolTimedOut => timed_out += 1,
+                        e => panic!("{e}"),
+                    }
+                }
+                timed_out
+            });
+        }
+        let timed_out: usize = clients.join_all().await.into_iter().sum();
+        assert_eq!(timed_out, 0, "of 40000 checkouts");
     }
 
     #[test]
