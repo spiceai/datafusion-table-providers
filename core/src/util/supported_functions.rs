@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use super::zoned_timestamps::is_marker;
 use datafusion::{
     catalog::Session,
     common::tree_node::{TreeNode, TreeNodeRecursion},
@@ -66,7 +67,7 @@ pub fn contains_unsupported_functions(
 /// treat that as "unknown" and take the safe branch rather than guess; for a
 /// rendering that is only correct for one of two column types, the safe branch
 /// is to refuse the call and let the local engine evaluate it.
-fn expression_scope(plan: &LogicalPlan) -> Option<Arc<DFSchema>> {
+pub(crate) fn expression_scope(plan: &LogicalPlan) -> Option<Arc<DFSchema>> {
     if let LogicalPlan::TableScan(scan) = plan {
         // Scan filters resolve against the full source, including columns
         // omitted by the scan projection.
@@ -300,6 +301,9 @@ impl FunctionSupport {
         let _ = expr.apply(|e| {
             let support_child = self.supports_expression(e, schema)
                 && match e {
+                    // Written for the backend, so a list of `DataFusion`'s functions that it
+                    // lacks does not apply.
+                    Expr::ScalarFunction(call) if is_marker(call) => true,
                     Expr::ScalarFunction(call) => {
                         self.supports_scalar(&call.func) && self.supports_scalar_call(call, schema)
                     }
