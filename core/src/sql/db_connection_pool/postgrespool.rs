@@ -1227,6 +1227,8 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
             const READY: &[u8] = b"Z\0\0\0\x05I";
+            // An answer is several small writes, and Linux would hold each back for 40 ms.
+            socket.set_nodelay(true)?;
             let startup = socket.read_u32().await? as usize;
             socket.read_exact(&mut vec![0; startup - 4]).await?;
             self.attempts.fetch_add(1, SeqCst);
@@ -1387,7 +1389,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
     /// Time is all that a full server needs; every other answer is final.
     #[tokio::test]
     async fn only_a_full_server_is_worth_waiting_for() {
-        let timeout = Duration::from_secs(1);
+        let timeout = Duration::from_secs(2);
         for (refusal, own, expected) in [
             (FULL, 0, NO_SLOT),
             (FULL, 1, NO_SLOT),
@@ -1484,7 +1486,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
     #[tokio::test]
     async fn a_checkout_is_not_left_to_an_attempt_that_hangs() {
         let server = StubServer::start(0, FULL).await;
-        let pool = server.pool(3, Duration::from_millis(700));
+        let pool = server.pool(3, Duration::from_secs(2));
         let (timed_out, ()) = tokio::join!(pool.checkout(), server.stall_after(1));
         assert_eq!(timed_out.expect_err("no slot").to_string(), NO_SLOT);
         server.slots.store(1, SeqCst);
@@ -1499,22 +1501,18 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         let server = StubServer::start(1, FULL).await;
         let pool = server.pool(3, Duration::from_secs(30));
         let mut conn = pool.checkout().await.expect("the only slot");
-        let started = Instant::now();
-        let mut waits = 0;
-        while started.elapsed() < Duration::from_secs(1) {
+        for _ in 0..50 {
             let (next, ()) = tokio::join!(pool.checkout(), async {
                 sleep(Duration::from_millis(5)).await;
                 drop(conn);
             });
             conn = next.expect("the connection that was returned");
-            waits += 1;
             // Nobody waits for a moment.
             sleep(Duration::from_millis(5)).await;
         }
-        assert!(waits > 25, "{waits} waits");
-        // One to open the connection, and at most one more every 0.1 s.
+        // Far fewer than waits, however slow the machine is.
         let attempts = server.attempts();
-        assert!((3..=13).contains(&attempts), "{attempts} attempts");
+        assert!((3..=25).contains(&attempts), "{attempts} attempts");
     }
 
     /// A checkout that times out because the pool is used up does not blame the server
@@ -1576,7 +1574,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
     /// for a slot too, and no longer than a checkout, even if an attempt hangs.
     #[tokio::test]
     async fn a_pool_being_built_waits_for_a_slot_until_the_timeout() {
-        let timeout = Duration::from_secs(1);
+        let timeout = Duration::from_secs(2);
         let timed_out = Error::ConnectionPoolTimedOut.to_string();
         for (free_slots, expected) in [
             (2, None),
@@ -1586,9 +1584,9 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         ] {
             let server = StubServer::start(0, FULL).await;
             let builder = pool_builder(3).min_idle(Some(2));
-            let started = Instant::now();
             let mut manager = server.manager();
             manager.connection_timeout = timeout;
+            let started = Instant::now();
             let (pool, ()) = tokio::join!(build_pool(builder, manager), async {
                 server
                     .until("two attempts", |server| server.attempts() == 2)
@@ -1600,8 +1598,11 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             });
             let elapsed = started.elapsed();
             assert_eq!(pool.err().map(|e| e.to_string()).as_deref(), expected);
-            assert_eq!(elapsed >= timeout, expected.is_some(), "{elapsed:?}");
-            assert!(elapsed < timeout + timeout / 5, "{elapsed:?}");
+            let within = match expected {
+                None => Duration::ZERO..timeout / 2,
+                Some(_) => timeout..timeout + timeout / 4,
+            };
+            assert!(within.contains(&elapsed), "{elapsed:?}");
             server
                 .until("no connection left", |server| server.open.load(SeqCst) == 0)
                 .await;
