@@ -14,7 +14,7 @@ use crate::{
     docker::{ContainerRunnerBuilder, RunningContainer},
 };
 
-const PG_PASSWORD: &str = "runtime-integration-test-pw";
+pub(super) const PG_PASSWORD: &str = "runtime-integration-test-pw";
 const PG_DOCKER_CONTAINER: &str = "runtime-integration-test-postgres";
 
 pub(super) fn get_pg_params(port: usize) -> HashMap<String, String> {
@@ -28,6 +28,12 @@ pub(super) fn get_pg_params(port: usize) -> HashMap<String, String> {
     params
 }
 
+/// The image to run: `PG_DOCKER_IMAGE` if it is set, or `image` from `registry`.
+pub(super) fn pg_docker_image(image: &str, registry: Option<&str>) -> String {
+    std::env::var("PG_DOCKER_IMAGE")
+        .unwrap_or_else(|_| format!("{}/{}", registry.unwrap_or(&container_registry()), image))
+}
+
 #[instrument]
 pub(super) async fn start_postgres_docker_container(
     image: &str,
@@ -37,8 +43,7 @@ pub(super) async fn start_postgres_docker_container(
     let container_name = format!("{PG_DOCKER_CONTAINER}-{port}");
     let port = port.try_into().unwrap_or(15432);
 
-    let pg_docker_image = std::env::var("PG_DOCKER_IMAGE")
-        .unwrap_or_else(|_| format!("{}/{}", registry.unwrap_or(&container_registry()), image));
+    let pg_docker_image = pg_docker_image(image, registry);
 
     let running_container = ContainerRunnerBuilder::new(container_name)
         .image(pg_docker_image)
