@@ -13,11 +13,13 @@ use crate::sql::sql_provider_datafusion::{
     get_stream, to_execution_error, SqlTable, UnableToGetSchemaSnafu,
 };
 use crate::util::supported_functions::contains_unsupported_functions;
+use crate::util::zoned_timestamps::ZonedTimestamps;
 use datafusion::{
     arrow::datatypes::SchemaRef,
     common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::LogicalPlan,
+    optimizer::OptimizerRule,
     physical_plan::{stream::RecordBatchStreamAdapter, SendableRecordBatchStream},
     sql::unparser::dialect::{DefaultDialect, Dialect},
 };
@@ -93,7 +95,18 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
         // unparse a plan the remote can't handle.
         self.function_support.as_ref().is_none_or(|func_supp| {
             !contains_unsupported_functions(plan, func_supp).unwrap_or(true)
-        })
+        }) && self
+            .zoned_timestamps
+            .as_ref()
+            .is_none_or(|zoned| zoned.supports_plan(plan))
+    }
+
+    /// Runs on a whole candidate plan before [`Self::can_execute_plan`] sees it.
+    fn pre_federation_optimizer_rules(&self) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+        self.zoned_timestamps
+            .iter()
+            .map(ZonedTimestamps::optimizer_rule)
+            .collect()
     }
 
     /// Uses the same switch as the scan's own sort pushdown

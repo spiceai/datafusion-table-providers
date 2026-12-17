@@ -11,6 +11,7 @@ use crate::sql::db_connection_pool::{
 use crate::sql::sql_provider_datafusion::{expr, expr::Engine, SqlTable};
 use crate::util::schema::SchemaValidator;
 use crate::util::supported_functions::FunctionSupport;
+use crate::util::zoned_timestamps::ZonedTimestamps;
 use crate::UnsupportedTypeAction;
 use arrow::{
     array::RecordBatch,
@@ -155,7 +156,7 @@ impl PostgresTableFactory {
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
-        Self::finish_table_provider(table)
+        Self::finish_table_provider(table, self.pool.zoned_timestamps())
     }
 
     /// A provider for `table_reference` using a schema the caller already has.
@@ -187,7 +188,7 @@ impl PostgresTableFactory {
             Some(Engine::Postgres),
         );
 
-        Self::finish_table_provider(table)
+        Self::finish_table_provider(table, self.pool.zoned_timestamps())
     }
 
     /// The dialect and federation wrapping both constructors share.
@@ -197,8 +198,13 @@ impl PostgresTableFactory {
     /// differently for no reason the caller could see.
     fn finish_table_provider(
         table: SqlTable<PostgresPooledConnection, &'static (dyn ToSql + Sync)>,
+        zoned_timestamps: ZonedTimestamps,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
-        let table_provider = Arc::new(table.with_dialect(Arc::new(PostgreSqlDialect {})));
+        let table_provider = Arc::new(
+            table
+                .with_dialect(Arc::new(PostgreSqlDialect {}))
+                .with_zoned_timestamps(Some(zoned_timestamps)),
+        );
 
         #[cfg(feature = "postgres-federation")]
         let table_provider = Arc::new(
@@ -373,6 +379,7 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             .context(UnableToCommitPostgresTransactionSnafu)
             .map_err(to_datafusion_error)?;
 
+        let zoned_timestamps = pool.zoned_timestamps();
         let dyn_pool: Arc<DynPostgresConnectionPool> = pool;
 
         let read_provider = Arc::new(
@@ -385,7 +392,8 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             )
             .with_dialect(Arc::new(PostgreSqlDialect {}))
             .with_constraints(cmd.constraints.clone())
-            .with_function_support(self.function_support.clone()),
+            .with_function_support(self.function_support.clone())
+            .with_zoned_timestamps(Some(zoned_timestamps)),
         );
 
         #[cfg(feature = "postgres-federation")]

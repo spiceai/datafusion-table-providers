@@ -10,12 +10,12 @@ use crate::{
         dbconnection::{get_schema, query_arrow},
         DbConnectionPool,
     },
-    util::supported_functions::FunctionSupport,
+    util::{supported_functions::FunctionSupport, zoned_timestamps::ZonedTimestamps},
 };
 use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
-    common::Constraints,
+    common::{Constraints, DFSchema},
     sql::sqlparser::{
         dialect::GenericDialect,
         keywords::Keyword,
@@ -91,6 +91,7 @@ pub struct SqlTable<T: 'static, P: 'static> {
     pub(crate) dialect: Option<Arc<dyn Dialect + Send + Sync>>,
     constraints: Option<Constraints>,
     pub(crate) function_support: Option<FunctionSupport>,
+    zoned_timestamps: Option<ZonedTimestamps>,
     allow_physical_filter_pushdown: bool,
     allow_physical_sort_pushdown: bool,
 }
@@ -152,10 +153,15 @@ impl<T, P> SqlTable<T, P> {
             pool: Arc::clone(pool),
             schema: schema.into(),
             table_reference: table_reference.into(),
-            engine,
             dialect: pool.dialect(),
             constraints: None,
             function_support: None,
+            // `PostgreSQL` has no timestamp with a zone of its own, so nothing that names one
+            // is sent unless the caller says how. This takes sessions in UTC, which
+            // `PostgresConnectionPool` sets: they compare a `timestamp` with a `timestamptz`.
+            zoned_timestamps: matches!(engine, Some(Engine::Postgres))
+                .then(ZonedTimestamps::default),
+            engine,
             allow_physical_filter_pushdown: true,
             allow_physical_sort_pushdown: true,
         }
@@ -165,6 +171,22 @@ impl<T, P> SqlTable<T, P> {
     pub fn with_function_support(mut self, function_support: Option<FunctionSupport>) -> Self {
         self.function_support = function_support;
         self
+    }
+
+    /// Sends the engine only the timestamps in a named zone that `zoned_timestamps` allows,
+    /// in the form it gives them. `None` sends every one as the dialect writes it.
+    #[must_use]
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+        self.zoned_timestamps = zoned_timestamps;
+        self
+    }
+
+    /// The form of a scan filter to write in SQL, or `None` to keep it local.
+    fn filter_to_push(&self, filter: &Expr) -> Option<Expr> {
+        match &self.zoned_timestamps {
+            Some(zoned) => zoned.rewrite_filter(filter, &DFSchema::try_from(self.schema()).ok()?),
+            None => Some(filter.clone()),
+        }
     }
 
     #[must_use]
@@ -239,7 +261,12 @@ impl<T, P> SqlTable<T, P> {
             let unparser = Unparser::new(dialect.as_ref());
             let filter_expr = filters
                 .iter()
-                .map(|f| unparser.expr_to_sql(f).map(|s| s.to_string()))
+                .map(|f| {
+                    let filter = self.filter_to_push(f).ok_or_else(|| {
+                        DataFusionError::Plan(format!("The source cannot evaluate the filter {f}"))
+                    })?;
+                    unparser.expr_to_sql(&filter).map(|s| s.to_string())
+                })
                 .collect::<std::result::Result<Vec<String>, DataFusionError>>()
                 .context(UnableToGenerateSQLDataFusionSnafu)?;
             format!("WHERE {}", filter_expr.join(" AND "))
@@ -288,6 +315,7 @@ impl<T, P> SqlTable<T, P> {
             self.dialect_arc(),
         )?
         .with_function_support(self.function_support.clone())
+        .with_zoned_timestamps(self.zoned_timestamps.clone())
         .with_allow_physical_filter_pushdown(self.allow_physical_filter_pushdown)
         .with_allow_physical_sort_pushdown(self.allow_physical_sort_pushdown);
         Ok(Arc::new(exec))
@@ -381,9 +409,12 @@ impl<T, P> TableProvider for SqlTable<T, P> {
                 // Use the same Unparser that scan_to_sql() uses for actual SQL
                 // generation, so the capability check matches what can really
                 // be converted to SQL for the target dialect.
-                match unparser.expr_to_sql(f) {
-                    Ok(_) => TableProviderFilterPushDown::Exact,
-                    Err(_) => TableProviderFilterPushDown::Unsupported,
+                match self
+                    .filter_to_push(f)
+                    .map(|filter| unparser.expr_to_sql(&filter))
+                {
+                    Some(Ok(_)) => TableProviderFilterPushDown::Exact,
+                    _ => TableProviderFilterPushDown::Unsupported,
                 }
             })
             .collect();
@@ -551,6 +582,7 @@ pub struct SqlExec<T, P> {
     properties: Arc<PlanProperties>,
     dialect: Arc<dyn Dialect + Send + Sync>,
     function_support: Option<FunctionSupport>,
+    zoned_timestamps: Option<ZonedTimestamps>,
     allow_physical_filter_pushdown: bool,
     allow_physical_sort_pushdown: bool,
 }
@@ -564,6 +596,7 @@ impl<T, P> Clone for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         }
@@ -592,6 +625,7 @@ impl<T, P> SqlExec<T, P> {
             )),
             dialect,
             function_support: None,
+            zoned_timestamps: None,
             allow_physical_filter_pushdown: true,
             allow_physical_sort_pushdown: true,
         })
@@ -602,6 +636,13 @@ impl<T, P> SqlExec<T, P> {
     #[must_use]
     pub fn with_function_support(mut self, function_support: Option<FunctionSupport>) -> Self {
         self.function_support = function_support;
+        self
+    }
+
+    /// See [`SqlTable::with_zoned_timestamps`].
+    #[must_use]
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+        self.zoned_timestamps = zoned_timestamps;
         self
     }
 
@@ -755,11 +796,20 @@ fn physical_expr_to_sql(
     expr: &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
     dialect: &dyn Dialect,
     function_support: Option<&FunctionSupport>,
+    zoned_timestamps: Option<&ZonedTimestamps>,
+    schema: &SchemaRef,
 ) -> Option<String> {
     let logical_expr = physical_expr_to_logical_expr(expr)?;
     if function_support.is_some_and(|support| !support.supports(&logical_expr, None)) {
         return None;
     }
+    let logical_expr = match zoned_timestamps {
+        Some(zoned) => {
+            let schema = DFSchema::try_from(Arc::clone(schema)).ok()?;
+            zoned.rewrite_filter(&logical_expr, &schema)?
+        }
+        None => logical_expr,
+    };
     let unparser = Unparser::new(dialect);
     unparser
         .expr_to_sql(&logical_expr)
@@ -950,6 +1000,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         }))
@@ -981,6 +1032,8 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
                 &parent_filter.filter,
                 self.dialect(),
                 self.function_support.as_ref(),
+                self.zoned_timestamps.as_ref(),
+                &self.projected_schema,
             ) {
                 Some(sql_fragment) => {
                     accepted_filters.push(sql_fragment);
@@ -1016,6 +1069,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         };
@@ -1098,6 +1152,7 @@ impl<T: 'static, P: 'static> SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         };
@@ -1380,22 +1435,23 @@ mod tests {
         use std::sync::Arc;
 
         use async_trait::async_trait;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
         use datafusion::common::DFSchema;
         use datafusion::common::TableReference;
         use datafusion::datasource::TableProvider;
         use datafusion::logical_expr::expr::ScalarFunction;
         use datafusion::logical_expr::{
-            col, create_udf, lit, ColumnarValue, Expr, ScalarUDF, TableProviderFilterPushDown,
-            Volatility,
+            cast, col, create_udf, lit, ColumnarValue, Expr, ScalarUDF,
+            TableProviderFilterPushDown, Volatility,
         };
-        use datafusion::sql::unparser::dialect::SqliteDialect;
+        use datafusion::sql::unparser::dialect::{PostgreSqlDialect, SqliteDialect};
 
         use crate::sql::db_connection_pool::{
             dbconnection::DbConnection, DbConnectionPool, JoinPushDown,
         };
-        use crate::sql::sql_provider_datafusion::SqlTable;
+        use crate::sql::sql_provider_datafusion::{expr::Engine, SqlTable};
         use crate::util::supported_functions::{FunctionRestriction, FunctionSupport};
+        use crate::util::zoned_timestamps::ZonedTimestamps;
 
         struct MockConn {}
 
@@ -1459,6 +1515,67 @@ mod tests {
                 Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
             ));
             Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![col("name")]))
+        }
+
+        #[test]
+        fn a_postgres_table_sends_a_time_as_its_instant_or_not_at_all() {
+            let timestamp =
+                |zone: Option<&str>| DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("ts", timestamp(Some("UTC")), true),
+                Field::new("nts", timestamp(None), true),
+            ]));
+            let pool = Arc::new(MockDBPool {})
+                as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+            let users = || TableReference::bare("users");
+            let engine = Some(Engine::Postgres);
+            // Without a word on which zoned timestamps the server has, none is sent.
+            let table = || {
+                SqlTable::new_with_schema("users", &pool, Arc::clone(&schema), users(), engine)
+                    .with_dialect(Arc::new(PostgreSqlDialect {}))
+            };
+            let strict = table();
+            let postgres = table().with_zoned_timestamps(Some(ZonedTimestamps::postgres()));
+
+            let in_seoul = cast(col("users.ts"), timestamp(Some("Asia/Seoul")));
+            let zoned = in_seoul.gt_eq(lit("2026-12-05"));
+            let with_offset = col("users.nts").lt(lit("2026-12-05T00:00:00+09:00"));
+            // `PostgreSQL` would round it.
+            let finer = col("users.nts").lt(lit("2026-12-05T00:00:00.0000005+09:00"));
+            for (table, filter, expected) in [
+                (&postgres, &finer, None),
+                (&strict, &finer, None),
+                (
+                    &postgres,
+                    &zoned,
+                    Some("\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)"),
+                ),
+                (&strict, &zoned, None),
+                (
+                    &postgres,
+                    &with_offset,
+                    Some("\"nts\" < '2026-12-04 15:00:00'"),
+                ),
+                (
+                    &strict,
+                    &with_offset,
+                    Some("\"nts\" < '2026-12-04 15:00:00'"),
+                ),
+            ] {
+                let support = table.supports_filters_pushdown(&[filter]).expect("support");
+                let sql = table.scan_to_sql(None, std::slice::from_ref(filter), None);
+                match expected {
+                    Some(expected) => {
+                        assert_eq!(support, [TableProviderFilterPushDown::Exact]);
+                        let sql = sql.expect("a filter that is supported");
+                        assert!(sql.contains(expected), "{sql}");
+                    }
+                    None => {
+                        assert_eq!(support, [TableProviderFilterPushDown::Unsupported]);
+                        assert!(sql.is_err());
+                    }
+                }
+            }
         }
 
         fn assert_pushdown(filter: Expr, expected: TableProviderFilterPushDown) {
@@ -2488,6 +2605,52 @@ mod tests {
 
         fn default_dialect() -> &'static dyn Dialect {
             &DefaultDialect {}
+        }
+
+        /// No filter here names a zone.
+        fn physical_expr_to_sql(
+            expr: &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+            dialect: &dyn Dialect,
+            function_support: Option<&FunctionSupport>,
+        ) -> Option<String> {
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+            super::super::physical_expr_to_sql(expr, dialect, function_support, None, &schema)
+        }
+
+        #[test]
+        fn a_zoned_filter_is_sent_as_its_instant_or_not_at_all() {
+            use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+            use datafusion::physical_expr::expressions::CastExpr;
+            use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+
+            let in_zone =
+                |zone: &str| DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(zone)));
+            let schema = Arc::new(Schema::new(vec![Field::new("ts", in_zone("UTC"), true)]));
+            // 2026-12-06 00:00 in Seoul, which is 15:00 of the day before in UTC.
+            let bound = ScalarValue::TimestampNanosecond(
+                Some(1_796_482_800_000_000_000),
+                Some(Arc::from("Asia/Seoul")),
+            );
+            let filter: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+                Arc::new(BinaryExpr::new(
+                    Arc::new(CastExpr::new(col("ts"), in_zone("Asia/Seoul"), None)),
+                    Operator::GtEq,
+                    Arc::new(Literal::new(bound)),
+                ));
+            let sent = |zoned: ZonedTimestamps| {
+                super::super::physical_expr_to_sql(
+                    &filter,
+                    &PostgreSqlDialect {},
+                    None,
+                    Some(&zoned),
+                    &schema,
+                )
+            };
+            assert_eq!(
+                sent(ZonedTimestamps::postgres()).as_deref(),
+                Some("(\"ts\" >= CAST('2026-12-05T15:00:00+00:00' AS TIMESTAMP))")
+            );
+            assert_eq!(sent(ZonedTimestamps::default()), None);
         }
 
         #[test]
