@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 mod common;
 mod complex_destination;
+mod connection_slots;
 mod numeric_destination;
 mod schema;
 mod timestamps;
