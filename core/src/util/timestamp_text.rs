@@ -288,9 +288,11 @@ impl Offsets<'_> {
                 .any(|operand| text_in_utc(operand, data_type).is_some());
             return false;
         }
-        operands.into_iter().fold(false, |changed, operand| {
-            self.apply(operand, data_type) || changed
-        })
+        let mut changed = false;
+        for operand in operands {
+            changed |= self.apply(operand, data_type);
+        }
+        changed
     }
 
     /// Replaces `expr` if it is text whose offset the engine ignores when it reads a
