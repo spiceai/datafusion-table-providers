@@ -1434,22 +1434,23 @@ mod tests {
         use std::sync::Arc;
 
         use async_trait::async_trait;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
         use datafusion::common::DFSchema;
         use datafusion::common::TableReference;
         use datafusion::datasource::TableProvider;
         use datafusion::logical_expr::expr::ScalarFunction;
         use datafusion::logical_expr::{
-            col, create_udf, lit, ColumnarValue, Expr, ScalarUDF, TableProviderFilterPushDown,
-            Volatility,
+            cast, col, create_udf, lit, ColumnarValue, Expr, ScalarUDF,
+            TableProviderFilterPushDown, Volatility,
         };
-        use datafusion::sql::unparser::dialect::SqliteDialect;
+        use datafusion::sql::unparser::dialect::{PostgreSqlDialect, SqliteDialect};
 
         use crate::sql::db_connection_pool::{
             dbconnection::DbConnection, DbConnectionPool, JoinPushDown,
         };
-        use crate::sql::sql_provider_datafusion::SqlTable;
+        use crate::sql::sql_provider_datafusion::{expr::Engine, SqlTable};
         use crate::util::supported_functions::{FunctionRestriction, FunctionSupport};
+        use crate::util::zoned_timestamps::ZonedTimestamps;
 
         struct MockConn {}
 
@@ -1513,6 +1514,63 @@ mod tests {
                 Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
             ));
             Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![col("name")]))
+        }
+
+        #[test]
+        fn a_postgres_table_sends_a_time_as_its_instant_or_not_at_all() {
+            let timestamp =
+                |zone: Option<&str>| DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("ts", timestamp(Some("UTC")), true),
+                Field::new("nts", timestamp(None), true),
+            ]));
+            let pool = Arc::new(MockDBPool {})
+                as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+            let users = || TableReference::bare("users");
+            let engine = Some(Engine::Postgres);
+            // Without a word on which zoned timestamps the server has, none is sent.
+            let table = || {
+                SqlTable::new_with_schema("users", &pool, Arc::clone(&schema), users(), engine)
+                    .with_dialect(Arc::new(PostgreSqlDialect {}))
+            };
+            let strict = table();
+            let postgres = table().with_zoned_timestamps(Some(ZonedTimestamps::postgres()));
+
+            let in_seoul = cast(col("users.ts"), timestamp(Some("Asia/Seoul")));
+            let zoned = in_seoul.gt_eq(lit("2026-12-05"));
+            let with_offset = col("users.nts").lt(lit("2026-12-05T00:00:00+09:00"));
+            for (table, filter, expected) in [
+                (
+                    &postgres,
+                    &zoned,
+                    Some("\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)"),
+                ),
+                (&strict, &zoned, None),
+                (
+                    &postgres,
+                    &with_offset,
+                    Some("\"nts\" < '2026-12-04 15:00:00'"),
+                ),
+                (
+                    &strict,
+                    &with_offset,
+                    Some("\"nts\" < '2026-12-04 15:00:00'"),
+                ),
+            ] {
+                let support = table.supports_filters_pushdown(&[filter]).expect("support");
+                let sql = table.scan_to_sql(None, std::slice::from_ref(filter), None);
+                match expected {
+                    Some(expected) => {
+                        assert_eq!(support, [TableProviderFilterPushDown::Exact]);
+                        let sql = sql.expect("a filter that is supported");
+                        assert!(sql.contains(expected), "{sql}");
+                    }
+                    None => {
+                        assert_eq!(support, [TableProviderFilterPushDown::Unsupported]);
+                        assert!(sql.is_err());
+                    }
+                }
+            }
         }
 
         fn assert_pushdown(filter: Expr, expected: TableProviderFilterPushDown) {

@@ -196,18 +196,16 @@ impl ZoneFacts {
     /// The facts of a zone by name. Finding its offset changes takes about a millisecond, so
     /// they are kept for the process.
     fn of(zone: &str) -> Option<Arc<Self>> {
-        static KNOWN: LazyLock<Mutex<HashMap<String, Option<Arc<ZoneFacts>>>>> =
+        static KNOWN: LazyLock<Mutex<HashMap<String, Arc<ZoneFacts>>>> =
             LazyLock::new(Mutex::default);
         let known = || KNOWN.lock().ok()?.get(zone).cloned();
-        known().unwrap_or_else(|| {
-            let facts = zone.parse().ok().and_then(|parsed| {
-                let first = offset_at(parsed, 0)?;
-                Some(Arc::new(Self::new(first, &offset_changes(parsed))))
-            });
+        known().or_else(|| {
+            let parsed = zone.parse().ok()?;
+            let facts = Arc::new(Self::new(offset_at(parsed, 0)?, &offset_changes(parsed)));
             if let Ok(mut known) = KNOWN.lock() {
-                known.insert(zone.to_string(), facts.clone());
+                known.insert(zone.to_string(), Arc::clone(&facts));
             }
-            facts
+            Some(facts)
         })
     }
 
@@ -508,13 +506,16 @@ impl ZonedTimestamps {
         // table does not know. A scan reads one table, so the name alone finds the column.
         let unqualified = unnormalize_col(filter.clone());
         let applied = apply_offsets_in(unqualified, schema, false).ok()?;
-        let unqualified = applied.data;
+        if applied.incomplete {
+            return None;
+        }
+        let unqualified = applied.result.data;
         let zoned_column = schema
             .fields()
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
         if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
-            return Some(if applied.transformed {
+            return Some(if applied.result.transformed {
                 unqualified
             } else {
                 filter.clone()
@@ -818,7 +819,7 @@ impl OptimizerRule for RewriteZonedTimestamps {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        apply_offsets(plan)?.transform_data(|plan| {
+        apply_offsets(plan)?.result.transform_data(|plan| {
             if !mentions_a_zone(&plan)? {
                 return Ok(Transformed::no(plan));
             }
@@ -1828,7 +1829,14 @@ mod tests {
         if !zoned.supports_plan(&rewritten) {
             return None;
         }
+        // Each node can be planned again, and then still gives the columns it did.
+        let replanned = rewritten
+            .clone()
+            .transform_up(|node| Ok(Transformed::yes(node.recompute_schema()?)))
+            .expect(sql)
+            .data;
         assert_eq!(plan.schema(), rewritten.schema(), "{sql}");
+        assert_eq!(plan.schema(), replanned.schema(), "{sql}");
         assert_eq!(rewritten, rewrite(zoned, rewritten.clone()), "{sql}");
         Some(
             Unparser::new(&PostgreSqlDialect {})
@@ -2061,7 +2069,6 @@ mod tests {
                 format!("SELECT id FROM t WHERE {condition}"),
                 format!("SELECT {condition} FROM t"),
                 format!("SELECT count(CASE WHEN {condition} THEN 1 END) AS n FROM t"),
-                format!("SELECT count(*) FILTER (WHERE {condition}) FROM t GROUP BY id"),
                 format!("SELECT a.id FROM t a JOIN (SELECT * FROM t WHERE {condition}) b ON a.id = b.id"),
             ] {
                 // An engine that gets no zoned timestamp reads text the same way.
@@ -2073,6 +2080,18 @@ mod tests {
                     assert_eq!(in_text(&sent), constants, "{sql}\n{sent}");
                 }
             }
+        }
+        // A column named after the text of its filter, and a time finer than a microsecond.
+        for sql in [
+            format!("SELECT count(*) FILTER (WHERE nts < '{seoul}') FROM t"),
+            "SELECT id FROM t WHERE nts < '2026-12-05T00:00:00.0000005+09:00'".to_string(),
+            "SELECT CAST('2026-12-05T00:00:00.0000005+09:00' AS TIMESTAMP) AS x FROM t".to_string(),
+        ] {
+            assert_eq!(
+                sent(&ZonedTimestamps::postgres(), &sql).await,
+                None,
+                "{sql}"
+            );
         }
     }
 
@@ -2107,6 +2126,13 @@ mod tests {
             format!("extract(second FROM {seoul})"),
             format!("CAST({seoul} AS VARCHAR)"),
             format!("nullif({seoul}, ts)"),
+            format!("{seoul} + INTERVAL '1 day'"),
+            format!("{seoul} - ts"),
+            format!("lag({seoul}) OVER (ORDER BY id)"),
+            format!("array_agg({seoul})"),
+            // Two zones, of which one value each cannot tell, and bounds of two types.
+            format!("CASE WHEN id = 1 THEN {seoul} ELSE ts AT TIME ZONE 'America/New_York' END"),
+            format!("{seoul} IN (TIMESTAMP '2026-12-13 00:00:00', ts)"),
             // Another value in each place the SQL repeats it.
             "extract(hour FROM (CASE WHEN random() < 0.5 THEN ts END) AT TIME ZONE 'Asia/Seoul')"
                 .to_string(),
@@ -2125,6 +2151,12 @@ mod tests {
             let sql = format!("SELECT {expr} AS x FROM t");
             assert_eq!(sent(&zones, &sql).await, None, "{sql}");
         }
+        let semi_join = "SELECT a.ts AT TIME ZONE 'Asia/Seoul' AS z FROM t a LEFT SEMI JOIN t b \
+             ON a.ts AT TIME ZONE 'Asia/Seoul' = b.ts";
+        assert_eq!(sent(&zones, semi_join).await, None);
+        assert!(sent(&zones, &semi_join.replace("LEFT SEMI", "LEFT"))
+            .await
+            .is_some());
         let day = "SELECT date_trunc('day', ts AT TIME ZONE 'America/Phoenix') AS x FROM t";
         assert!(sent(&zones, day).await.is_some());
         // An engine without the functions gets only plans that name no zone.
