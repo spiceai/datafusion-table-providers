@@ -361,8 +361,8 @@ where
         // nothing for a caller to drop yet and this phase cannot be cancelled.
         // For a driver that answers `execute_schema` without running the query —
         // a dry run, say — that is a metadata round trip. For one that falls
-        // back to the `LIMIT 0` wrapper, the remote database executes it, and a
-        // caller that goes away during it waits for that to finish.
+        // back to a row-free form of the query, the remote database executes
+        // it, and a caller that goes away during it waits for that to finish.
         let create_stream = || -> Result<SendableRecordBatchStream> {
             let schema: SchemaRef;
             {
@@ -376,15 +376,18 @@ where
 
                 match stmt.execute_schema() {
                     Ok(s) => schema = s.into(),
-                    // not all drivers implement execute_schema, so fall back to executing
-                    // a row-free form of the query to get the schema.
+                    // Not every driver implements `execute_schema`, and one that
+                    // does can refuse a query the remote runs, so fall back to
+                    // executing a row-free form of the query to get the schema.
                     Err(_) => {
-                        stmt.set_sql_query(schema_probe_query(sql))?;
-                        let result = stmt
-                            .execute()
-                            .boxed()
-                            .context(super::UnableToQueryArrowSnafu)?;
-                        schema = result.schema();
+                        schema = probe_schema(sql, |probe| -> Result<SchemaRef> {
+                            stmt.set_sql_query(probe)?;
+                            let result = stmt
+                                .execute()
+                                .boxed()
+                                .context(super::UnableToQueryArrowSnafu)?;
+                            Ok(result.schema())
+                        })?;
                     }
                 }
             }
@@ -518,40 +521,136 @@ where
     }
 }
 
-/// How a query whose schema is wanted can be made to return no rows.
-#[derive(Debug, PartialEq, Eq)]
+/// A form of a query that returns its schema and no rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaProbe {
-    /// Wrap the query in a CTE that is then selected from with `LIMIT 0`.
-    Wrap,
     /// Append `LIMIT 0` to the query itself.
     AppendLimit,
+    /// Wrap the query in a CTE that is then selected from with `LIMIT 0`.
+    Wrap,
+    /// Put the query in parentheses and append `LIMIT 0` after them.
+    ParenthesizeAndLimit,
     /// Run the query unchanged; it already bounds its own row count.
     AsIs,
 }
 
+impl SchemaProbe {
+    /// The statement to execute to learn the schema of `sql`.
+    fn query(self, sql: &str) -> String {
+        match self {
+            SchemaProbe::AppendLimit => format!("{sql}\nLIMIT 0"),
+            SchemaProbe::Wrap => {
+                format!("WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0")
+            }
+            SchemaProbe::ParenthesizeAndLimit => format!("({sql})\nLIMIT 0"),
+            SchemaProbe::AsIs => sql.to_string(),
+        }
+    }
+}
+
+/// The forms to execute for a query's schema: one to run, and one to run when
+/// the remote refuses the first.
+#[derive(Debug, PartialEq, Eq)]
+struct SchemaProbes {
+    first: SchemaProbe,
+    fallback: Option<SchemaProbe>,
+}
+
 /// Picks how to ask a driver for a query's schema without materialising it.
 ///
-/// Wrapping is the general form, but it is not always legal: `WITH RECURSIVE`
-/// is only allowed at the top level of a `BigQuery` statement, so wrapping a
-/// recursive query turns valid SQL into a syntax error. A query that opens its
-/// own `WITH` therefore keeps its text — and its CTE's position — and takes the
-/// row limit at the end instead, or runs unchanged when it already has one.
+/// A `SELECT` takes `LIMIT 0` at its end. That leaves its select list at the
+/// top level, where two output columns may share a name, as `a.id` and `b.id`
+/// of a join do. The wrapper moves the select list into a CTE, and there
+/// `MySQL` refuses two columns of one name ("Duplicate column name") while
+/// `SQLite` and `DuckDB` rename the second. The wrapper is the fallback, for a
+/// statement whose end does not take a limit after all.
 ///
-/// Decided on the text rather than by parsing it. A leading `WITH` is
+/// A `SELECT` that already ends in a row limit cannot take a second one, so it
+/// is wrapped, and when the remote refuses the wrapper it goes in parentheses
+/// with the limit after them. `MySQL` accepts that form; `PostgreSQL` and
+/// `SQLite` do not, which is why it comes second.
+///
+/// Wrapping is not always legal either: `WITH RECURSIVE` is only allowed at
+/// the top level of a `BigQuery` statement, so wrapping a recursive query
+/// turns valid SQL into a syntax error. A query that opens its own `WITH`
+/// therefore keeps its text — and its CTE's position — and takes the row limit
+/// at the end, or runs unchanged when it already has one.
+///
+/// Anything else is only wrapped. A probe must not change data or read the
+/// rows, and the wrapper is the one form no engine runs a writing statement
+/// in. That holds a `SELECT … INTO`, which creates its table even for zero
+/// rows; any text with a `;`, after which a driver may run the first statement
+/// and drop the rest, appended limit included; and a block comment left open,
+/// which `SQLite` runs to the end of the text, so that it takes the appended
+/// limit with it.
+///
+/// Decided on the text rather than by parsing it. A leading keyword is
 /// unambiguous — nothing may precede it, so no literal or comment can spell one
 /// — and parsing is both a needless second pass over every federated statement
 /// and, measured on a 6.8 KB generated one, deep enough to overflow the stack
-/// of the thread this runs on.
-fn schema_probe_for(sql: &str) -> SchemaProbe {
+/// of the thread this runs on. The checks on the rest of the text err towards
+/// the wrapper: an `into`, a `;` or a `/*` inside a literal only costs the
+/// other forms.
+fn schema_probes_for(sql: &str) -> SchemaProbes {
     let sql = sql.trim_start();
-    if !starts_with_keyword(sql, "WITH") {
-        return SchemaProbe::Wrap;
+    let only = |first| SchemaProbes {
+        first,
+        fallback: None,
+    };
+    if starts_with_keyword(sql, "WITH") {
+        return if ends_with_row_limit(sql) {
+            only(SchemaProbe::AsIs)
+        } else {
+            only(SchemaProbe::AppendLimit)
+        };
+    }
+    let is_one_reading_select = starts_with_keyword(sql, "SELECT")
+        && !sql.contains(';')
+        && !contains_keyword(sql, "INTO")
+        && !leaves_block_comment_open(sql);
+    if !is_one_reading_select {
+        return only(SchemaProbe::Wrap);
     }
     if ends_with_row_limit(sql) {
-        SchemaProbe::AsIs
+        SchemaProbes {
+            first: SchemaProbe::Wrap,
+            fallback: Some(SchemaProbe::ParenthesizeAndLimit),
+        }
     } else {
-        SchemaProbe::AppendLimit
+        SchemaProbes {
+            first: SchemaProbe::AppendLimit,
+            fallback: Some(SchemaProbe::Wrap),
+        }
     }
+}
+
+/// Runs the row-free forms of `sql` through `run` until one returns a schema.
+///
+/// When none does, the error is the wrapper's if the wrapper ran, and the
+/// first form's otherwise. Some engines refuse an appended limit or the
+/// parentheses whatever the query is, so those errors can be about the probe
+/// alone. The wrapper is refused for fewer reasons of its own, and `MySQL`
+/// reports a missing table or column in a wrapped query before a duplicate
+/// column name, so the wrapper's error names what is wrong with the query.
+fn probe_schema<E>(
+    sql: &str,
+    mut run: impl FnMut(&str) -> std::result::Result<SchemaRef, E>,
+) -> std::result::Result<SchemaRef, E> {
+    let probes = schema_probes_for(sql);
+    let first_error = match run(&probes.first.query(sql)) {
+        Ok(schema) => return Ok(schema),
+        Err(error) => error,
+    };
+    let Some(fallback) = probes.fallback else {
+        return Err(first_error);
+    };
+    run(&fallback.query(sql)).map_err(|fallback_error| {
+        if fallback == SchemaProbe::Wrap {
+            fallback_error
+        } else {
+            first_error
+        }
+    })
 }
 
 /// Whether `sql` opens with `keyword` as a word of its own.
@@ -584,16 +683,27 @@ fn ends_with_row_limit(sql: &str) -> bool {
         .any(|keyword| tail.contains(keyword))
 }
 
-/// Builds the query to execute to learn the schema of `sql` without returning
-/// its rows. See [`schema_probe_for`].
-fn schema_probe_query(sql: &str) -> String {
-    match schema_probe_for(sql) {
-        SchemaProbe::Wrap => {
-            format!("WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0")
-        }
-        SchemaProbe::AppendLimit => format!("{sql}\nLIMIT 0"),
-        SchemaProbe::AsIs => sql.to_string(),
-    }
+/// Whether the last `/*` in `sql` has no `*/` after it.
+fn leaves_block_comment_open(sql: &str) -> bool {
+    sql.rfind("/*").is_some_and(|open| {
+        sql.rfind("*/")
+            .is_none_or(|close| close < open + "/*".len())
+    })
+}
+
+/// Whether `keyword` is in `sql` as a word of its own, in any letter case.
+fn contains_keyword(sql: &str, keyword: &str) -> bool {
+    let is_word_byte = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let (sql, keyword) = (sql.as_bytes(), keyword.as_bytes());
+    sql.windows(keyword.len())
+        .enumerate()
+        .any(|(start, window)| {
+            let before = start.checked_sub(1).and_then(|index| sql.get(index));
+            let after = sql.get(start + keyword.len());
+            window.eq_ignore_ascii_case(keyword)
+                && !before.is_some_and(is_word_byte)
+                && !after.is_some_and(is_word_byte)
+        })
 }
 
 #[cfg(test)]
@@ -609,12 +719,196 @@ mod tests {
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
 
-    /// A query with no CTE of its own is wrapped, as it always was.
+    const SAME_NAME_JOIN: &str = "SELECT a.id, b.id FROM t AS a INNER JOIN t AS b ON (a.id = b.id)";
+
+    fn only(first: SchemaProbe) -> SchemaProbes {
+        SchemaProbes {
+            first,
+            fallback: None,
+        }
+    }
+
+    /// The schema of [`SAME_NAME_JOIN`]: two columns, both named `id`.
+    fn two_ids() -> SchemaRef {
+        let id = || arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false);
+        Arc::new(Schema::new(vec![id(), id()]))
+    }
+
+    /// A `SELECT` keeps its select list at the top level and takes the limit at
+    /// its end; the wrapper is what runs when the remote refuses that.
     #[test]
-    fn a_plain_query_is_wrapped_to_fetch_its_schema() {
+    fn a_select_takes_a_trailing_limit_before_the_wrapper() {
+        let sql = "SELECT `a` FROM `t`";
+        let probes = schema_probes_for(sql);
+
         assert_eq!(
-            schema_probe_query("SELECT `a` FROM `t`"),
+            probes,
+            SchemaProbes {
+                first: SchemaProbe::AppendLimit,
+                fallback: Some(SchemaProbe::Wrap),
+            }
+        );
+        assert_eq!(probes.first.query(sql), "SELECT `a` FROM `t`\nLIMIT 0");
+        assert_eq!(
+            SchemaProbe::Wrap.query(sql),
             "WITH fetch_schema AS (SELECT `a` FROM `t`) SELECT * FROM fetch_schema LIMIT 0"
+        );
+        assert_eq!(
+            schema_probes_for("  select\n`a` from `t` order by `a`"),
+            probes,
+            "letter case, leading space and a sort do not change the forms"
+        );
+    }
+
+    /// A second `LIMIT` does not parse, so a `SELECT` that limits itself is
+    /// wrapped, and goes in parentheses when the remote refuses the wrapper.
+    #[test]
+    fn a_select_that_limits_itself_is_wrapped_and_then_parenthesized() {
+        for tail in [
+            "LIMIT 3",
+            "ORDER BY a.id LIMIT 3 OFFSET 1",
+            "FETCH FIRST 3 ROWS ONLY",
+        ] {
+            let sql = format!("{SAME_NAME_JOIN} {tail}");
+            assert_eq!(
+                schema_probes_for(&sql),
+                SchemaProbes {
+                    first: SchemaProbe::Wrap,
+                    fallback: Some(SchemaProbe::ParenthesizeAndLimit),
+                },
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            SchemaProbe::ParenthesizeAndLimit.query("SELECT `a` FROM `t` LIMIT 3"),
+            "(SELECT `a` FROM `t` LIMIT 3)\nLIMIT 0"
+        );
+    }
+
+    /// A probe must not change data. Only the wrapper is a form no engine runs
+    /// a writing statement in, so nothing else is tried for a statement that is
+    /// not plainly one reading `SELECT`.
+    #[test]
+    fn a_statement_that_is_not_one_reading_select_is_only_wrapped() {
+        for sql in [
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "DELETE FROM t",
+            "VALUES (1)",
+            "SELECT * INTO copy FROM t",
+            "select id\ninto\tcopy from t",
+            "SELECT id FROM t; DELETE FROM t",
+            "SELECT id FROM t;",
+            "SELECT id FROM t LIMIT 3;",
+            "SELECT* FROM t",
+            "SELECTED",
+            // The text is not parsed, so a name or a literal that spells the
+            // keyword, or holds a `;`, also keeps a query to the wrapper.
+            "SELECT `into` FROM t",
+            "SELECT id FROM t WHERE note = 'a;b'",
+            "SELECT id FROM t WHERE note = '/*'",
+            // `SQLite` runs a block comment that is left open to the end of the
+            // text, so a limit after it would not be part of the statement.
+            "SELECT id FROM t /* open",
+            "SELECT id FROM t /* closed */ WHERE id > 3 /*",
+            "SELECT id FROM t LIMIT 3 /*/",
+        ] {
+            assert_eq!(schema_probes_for(sql), only(SchemaProbe::Wrap), "{sql}");
+        }
+        for sql in [
+            "SELECT into_stock, t.pinto FROM t",
+            "SELECT id FROM t WHERE note = 'pinto'",
+            "SELECT id /* first */ FROM t /* second */",
+            "SELECT id FROM t -- /* in a line comment that the next line ends */",
+        ] {
+            assert_eq!(
+                schema_probes_for(sql).first,
+                SchemaProbe::AppendLimit,
+                "a longer word is not the keyword, and a closed comment is no obstacle: {sql}"
+            );
+        }
+    }
+
+    /// `MySQL` refuses two columns of one name inside a CTE, with error 1060.
+    /// A join that returns `a.id` and `b.id` must not need the wrapper.
+    #[test]
+    fn two_columns_of_one_name_are_read_without_the_wrapper() {
+        let refuses_the_wrapper = |ran: &mut Vec<String>, probe: &str| {
+            ran.push(probe.to_string());
+            if probe.contains("fetch_schema") {
+                Err("Error 1060 (42S21): Duplicate column name 'id'".to_string())
+            } else {
+                Ok(two_ids())
+            }
+        };
+
+        let mut ran = Vec::new();
+        let schema = probe_schema(SAME_NAME_JOIN, |probe| refuses_the_wrapper(&mut ran, probe));
+        assert_eq!(schema, Ok(two_ids()));
+        assert_eq!(ran, [format!("{SAME_NAME_JOIN}\nLIMIT 0")]);
+
+        let limited = format!("{SAME_NAME_JOIN} LIMIT 3");
+        let mut ran = Vec::new();
+        let schema = probe_schema(&limited, |probe| refuses_the_wrapper(&mut ran, probe));
+        assert_eq!(schema, Ok(two_ids()));
+        assert_eq!(
+            ran,
+            [
+                format!("WITH fetch_schema AS ({limited}) SELECT * FROM fetch_schema LIMIT 0"),
+                format!("({limited})\nLIMIT 0"),
+            ]
+        );
+    }
+
+    /// When the remote refuses the limit at the end, the wrapper still answers.
+    #[test]
+    fn a_refused_trailing_limit_falls_back_to_the_wrapper() {
+        let sql = "SELECT a.id, b.id FROM t AS a, t AS b FOR UPDATE";
+        let mut ran = Vec::new();
+
+        let schema = probe_schema(sql, |probe| {
+            ran.push(probe.to_string());
+            if probe.starts_with("WITH fetch_schema") {
+                Ok(two_ids())
+            } else {
+                Err("syntax error at or near \"LIMIT\"".to_string())
+            }
+        });
+
+        assert_eq!(schema, Ok(two_ids()));
+        assert_eq!(
+            ran,
+            [
+                format!("{sql}\nLIMIT 0"),
+                format!("WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0"),
+            ]
+        );
+    }
+
+    /// A statement that fails in every form reports what the wrapper said, not
+    /// what the remote made of an appended limit or of the parentheses.
+    #[test]
+    fn a_statement_that_fails_in_every_form_reports_the_wrapper_error() {
+        let every_form_fails =
+            |sql: &str| probe_schema(sql, |probe| Err::<SchemaRef, _>(format!("failed: {probe}")));
+
+        for sql in [
+            "SELECT nope FROM t",
+            "SELECT nope FROM t LIMIT 3",
+            "DELETE FROM nope",
+        ] {
+            assert_eq!(
+                every_form_fails(sql),
+                Err(format!(
+                    "failed: WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0"
+                )),
+                "{sql}"
+            );
+        }
+        let cte = "WITH x AS (SELECT nope FROM t) SELECT * FROM x";
+        assert_eq!(
+            every_form_fails(cte),
+            Err(format!("failed: {cte}\nLIMIT 0")),
+            "a query with its own `WITH` has one form, and reports that one"
         );
     }
 
@@ -626,8 +920,10 @@ mod tests {
         let sql = "WITH RECURSIVE `grid` AS ((SELECT 0 AS `n`) UNION ALL \
                    (SELECT `n` + 1 FROM `grid` WHERE `n` < 9)) SELECT * FROM `grid`";
 
-        let probe = schema_probe_query(sql);
+        let probes = schema_probes_for(sql);
+        let probe = probes.first.query(sql);
 
+        assert_eq!(probes, only(SchemaProbe::AppendLimit));
         assert_eq!(probe, format!("{sql}\nLIMIT 0"));
         assert!(
             probe.starts_with("WITH RECURSIVE"),
@@ -640,8 +936,8 @@ mod tests {
     #[test]
     fn a_non_recursive_cte_is_also_not_wrapped() {
         assert_eq!(
-            schema_probe_for("WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x`"),
-            SchemaProbe::AppendLimit
+            schema_probes_for("WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x`"),
+            only(SchemaProbe::AppendLimit)
         );
     }
 
@@ -650,16 +946,16 @@ mod tests {
     #[test]
     fn a_cte_query_that_already_limits_itself_runs_unchanged() {
         let sql = "WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x` LIMIT 5";
-        assert_eq!(schema_probe_for(sql), SchemaProbe::AsIs);
-        assert_eq!(schema_probe_query(sql), sql);
+        assert_eq!(schema_probes_for(sql), only(SchemaProbe::AsIs));
+        assert_eq!(SchemaProbe::AsIs.query(sql), sql);
     }
 
     /// A trailing `ORDER BY` still leaves room for the limit.
     #[test]
     fn an_ordered_cte_query_takes_a_trailing_limit() {
         assert_eq!(
-            schema_probe_for("WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x` ORDER BY `n`"),
-            SchemaProbe::AppendLimit
+            schema_probes_for("WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x` ORDER BY `n`"),
+            only(SchemaProbe::AppendLimit)
         );
     }
 
@@ -667,11 +963,11 @@ mod tests {
     #[test]
     fn a_word_beginning_with_with_is_not_a_cte() {
         assert_eq!(
-            schema_probe_for("WITHDRAWN SELECT 1"),
-            SchemaProbe::Wrap,
+            schema_probes_for("WITHDRAWN SELECT 1"),
+            only(SchemaProbe::Wrap),
             "`WITHDRAWN` is not a `WITH` clause"
         );
-        assert_eq!(schema_probe_for("WITH"), SchemaProbe::Wrap);
+        assert_eq!(schema_probes_for("WITH"), only(SchemaProbe::Wrap));
     }
 
     /// The real statement that motivated this: a 6.8 KB generated recursive
@@ -690,17 +986,101 @@ mod tests {
         );
 
         assert!(sql.len() > 6_000, "the statement under test got smaller");
-        assert_eq!(schema_probe_for(&sql), SchemaProbe::AppendLimit);
-        assert!(schema_probe_query(&sql).starts_with("WITH RECURSIVE"));
+        assert_eq!(schema_probes_for(&sql), only(SchemaProbe::AppendLimit));
+        assert!(SchemaProbe::AppendLimit
+            .query(&sql)
+            .starts_with("WITH RECURSIVE"));
     }
 
     /// Leading whitespace does not hide the `WITH`.
     #[test]
     fn leading_whitespace_does_not_hide_the_cte() {
         assert_eq!(
-            schema_probe_for("\n  WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x`"),
-            SchemaProbe::AppendLimit
+            schema_probes_for("\n  WITH `x` AS (SELECT 1 AS `n`) SELECT * FROM `x`"),
+            only(SchemaProbe::AppendLimit)
         );
+    }
+
+    /// The `SQLite` driver has no `execute_schema`, so the schema of every query
+    /// comes from a probe. Inside the wrapper `SQLite` renames the second `id`
+    /// to `id:1`, a name the rows that follow do not carry.
+    #[tokio::test]
+    async fn a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite() {
+        use crate::sql::db_connection_pool::adbcpool::ADBCPool;
+        use crate::sql::db_connection_pool::DbConnectionPool;
+        use adbc_core::options::AdbcVersion;
+        use adbc_core::{Driver, LOAD_FLAG_DEFAULT};
+        use adbc_driver_manager::ManagedDriver;
+        use arrow::array::Int64Array;
+
+        let database = ManagedDriver::load_from_name(
+            "sqlite",
+            None,
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        )
+        .and_then(|mut driver| {
+            driver.new_database_with_opts([(
+                OptionDatabase::Uri,
+                OptionValue::String(":memory:".to_string()),
+            )])
+        });
+        let database = match database {
+            Ok(database) => database,
+            // CI installs the driver, so there a missing driver fails the test
+            // instead of passing it without a check.
+            Err(err) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "Skipping a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite because the SQLite ADBC driver was not found: {err}"
+                );
+                return;
+            }
+            Err(err) => panic!("the SQLite ADBC driver should load in CI: {err}"),
+        };
+        let pool = ADBCPool::new(database, None).expect("the pool should build");
+        let conn = pool.connect().await.expect("a connection should open");
+        let conn = conn
+            .as_sync()
+            .expect("the connection should be synchronous");
+        conn.execute("CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY)", &[])
+            .expect("the table should be created");
+        conn.execute("INSERT INTO t VALUES (1), (2), (3)", &[])
+            .expect("the rows should be inserted");
+
+        let stream = conn
+            .query_arrow(
+                "SELECT a.id, b.id FROM t AS a INNER JOIN t AS b ON (a.id + 1 = b.id) ORDER BY a.id",
+                &[],
+                None,
+            )
+            .expect("the join should run");
+
+        let names: Vec<String> = stream
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        assert_eq!(names, ["id", "id"]);
+        let batches = datafusion::physical_plan::common::collect(stream)
+            .await
+            .expect("the rows should be read");
+        let column = |index: usize| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("an Int64 column")
+                        .values()
+                        .to_vec()
+                })
+                .collect()
+        };
+        assert_eq!((column(0), column(1)), (vec![1, 2], vec![2, 3]));
     }
 
     /// What the fake driver did, so a test can assert on it rather than on
