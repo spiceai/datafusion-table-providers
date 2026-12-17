@@ -33,6 +33,7 @@ mod common;
 mod complex_destination;
 mod numeric_destination;
 mod schema;
+mod timestamps;
 #[cfg(feature = "postgres-federation")]
 mod zoned_timestamps;
 

@@ -19,7 +19,7 @@ use arrow::datatypes::{
 use arrow_json::ReaderBuilder;
 use bigdecimal::BigDecimal;
 use byteorder::{BigEndian, ReadBytesExt};
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Timelike};
 use composite::CompositeType;
 use geo_types::geometry::Point;
 use rust_decimal::Decimal;
@@ -63,6 +63,16 @@ pub enum Error {
         column: String,
         value: String,
         target: DataType,
+    },
+
+    #[snafu(display(
+        "Failed to read column '{column}': the {pg_type} {value} is outside 1677-09-21 00:12:43.145225 to 2262-04-11 23:47:16.854775, the range of a nanosecond timestamp. \
+        Exclude the value with a filter, or read the column as text at the source."
+    ))]
+    TimestampNotRepresentable {
+        column: String,
+        pg_type: Type,
+        value: String,
     },
 
     #[snafu(display("Failed to downcast builder for {postgres_type}"))]
@@ -725,7 +735,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                 }
                 Type::TIMESTAMPTZ => {
                     let v = row
-                        .try_get::<usize, Option<DateTime<Utc>>>(i)
+                        .try_get::<usize, Option<TimestampFromSql>>(i)
                         .with_context(|_| FailedToGetRowValueSnafu {
                             pg_type: Type::TIMESTAMPTZ,
                         })?;
@@ -757,14 +767,10 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         *arrow_field = Some(new_arrow_field);
                     }
 
-                    match v {
-                        Some(v) => {
-                            let utc_timestamp =
-                                v.to_utc().timestamp_nanos_opt().unwrap_or_default();
-                            timestamptz_builder.append_value(utc_timestamp);
-                        }
-                        None => timestamptz_builder.append_null(),
-                    }
+                    let nanoseconds = v
+                        .map(|v| v.nanoseconds(&Type::TIMESTAMPTZ, &column_names[i]))
+                        .transpose()?;
+                    timestamptz_builder.append_option(nanoseconds);
                 }
 
                 Type::DATE => {
@@ -1432,6 +1438,53 @@ impl<'a> FromSql<'a> for IntervalFromSql {
     }
 }
 
+// timestamptz_send - Postgres C (https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/timestamp.c)
+/// The microseconds since 2000-01-01, in UTC. The infinities are the ends
+/// of the range.
+struct TimestampFromSql(i64);
+
+impl TimestampFromSql {
+    /// Microseconds from 1970-01-01 to 2000-01-01.
+    const EPOCH: i64 = 946_684_800_000_000;
+
+    /// The nanoseconds since 1970-01-01 an Arrow timestamp holds. Adding to or multiplying an
+    /// infinity overflows, as it does for a finite value out of range.
+    fn nanoseconds(&self, pg_type: &Type, column: &str) -> Result<i64> {
+        let micros = self.0.checked_add(Self::EPOCH);
+        micros
+            .and_then(|micros| micros.checked_mul(1_000))
+            .with_context(|| TimestampNotRepresentableSnafu {
+                column,
+                pg_type: pg_type.clone(),
+                value: match self.0 {
+                    i64::MAX => "infinity".to_string(),
+                    i64::MIN => "-infinity".to_string(),
+                    // `PostgreSQL`'s range ends later than chrono's.
+                    _ => micros
+                        .and_then(DateTime::from_timestamp_micros)
+                        .map_or_else(
+                            || "after the year 262142".to_string(),
+                            |time| time.naive_utc().to_string(),
+                        ),
+                },
+            })
+    }
+}
+
+impl<'a> FromSql<'a> for TimestampFromSql {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let mut cursor = std::io::Cursor::new(raw);
+        Ok(TimestampFromSql(cursor.read_i64::<BigEndian>()?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::TIMESTAMPTZ)
+    }
+}
+
 // cash_send - Postgres C (https://github.com/postgres/postgres/blob/bd8fe12ef3f727ed3658daf9b26beaf2b891e9bc/src/backend/utils/adt/cash.c#L603)
 struct MoneyFromSql {
     cash_value: i64,
@@ -1929,6 +1982,55 @@ mod tests {
     /// Big-endian 16-bit words, the way `numeric_send` lays a value out.
     fn numeric_wire(words: &[u16]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_be_bytes()).collect()
+    }
+
+    /// The bytes are what `timestamptz_send` gives on `PostgreSQL` 18, and
+    /// the nanoseconds what its `extract(epoch FROM …)` gives.
+    #[test]
+    fn a_timestamp_is_read_exactly_or_refused() {
+        let read = |pg_type: &Type, micros: i64| {
+            assert!(TimestampFromSql::accepts(pg_type));
+            TimestampFromSql::from_sql(pg_type, &micros.to_be_bytes())
+                .expect("eight bytes")
+                .nanoseconds(pg_type, "at")
+        };
+        for pg_type in [Type::TIMESTAMPTZ] {
+            for (micros, nanos) in [
+                (0, 946_684_800_000_000_000),
+                (-1, 946_684_799_999_999_000),
+                (-946_684_800_000_000, 0),
+                // 1969-12-31 23:59:59.999999
+                (-946_684_800_000_001, -1_000),
+                // 1883-11-18 17:00:00
+                (-3_664_335_600_000_000, -2_717_650_800_000_000_000),
+                // 1677-09-21 00:12:43.145225 and 2262-04-11 23:47:16.854775
+                (-10_170_056_836_854_775, -9_223_372_036_854_775_000),
+                (8_276_687_236_854_775, 9_223_372_036_854_775_000),
+            ] {
+                assert_eq!(read(&pg_type, micros).expect("in range"), nanos);
+            }
+            for (micros, value) in [
+                (i64::MAX, "infinity"),
+                (i64::MIN, "-infinity"),
+                (-10_170_056_836_854_776, "1677-09-21 00:12:43.145224"),
+                (8_276_687_236_854_776, "2262-04-11 23:47:16.854776"),
+                // The first and the last `PostgreSQL` has: 4714-11-24 BC and 294276-12-31.
+                (-211_813_488_000_000_000, "-4713-11-24 00:00:00"),
+                (9_223_371_331_199_999_999, "after the year 262142"),
+            ] {
+                let error = read(&pg_type, micros).expect_err("out of range");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Failed to read column 'at': the {pg_type} {value} is outside \
+                         1677-09-21 00:12:43.145225 to 2262-04-11 23:47:16.854775, the range of \
+                         a nanosecond timestamp. Exclude the value with a filter, or read the \
+                         column as text at the source."
+                    )
+                );
+            }
+        }
+        assert!(TimestampFromSql::from_sql(&Type::TIMESTAMPTZ, &[0; 7]).is_err());
     }
 
     #[test]
