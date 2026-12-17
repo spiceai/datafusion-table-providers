@@ -284,9 +284,7 @@ async fn create_rows(pool: &PostgresConnectionPool, seed: u64) -> usize {
     conn.conn
         .execute(
             "INSERT INTO zoned
-             SELECT id, t,
-                    -- The reader cannot convert a `timestamp` from before 1970.
-                    CASE WHEN t >= 'epoch' THEN t AT TIME ZONE 'UTC' END,
+             SELECT id, t, t AT TIME ZONE 'UTC',
                     t + make_interval(hours => (id % 7)::int - 3)
              FROM (SELECT id, timestamptz 'epoch' + us * interval '1 microsecond' AS t
                    FROM unnest($1::int8[], $2::int8[]) AS i(id, us)) AS s",
@@ -449,7 +447,7 @@ async fn zoned_timestamps_match_datafusion() {
         None => (
             port,
             Some(
-                common::start_postgres_docker_container("library/postgres:18", port, None)
+                common::start_postgres_docker_container("postgres:18", port, None)
                     .await
                     .expect("container"),
             ),

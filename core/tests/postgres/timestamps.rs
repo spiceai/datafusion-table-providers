@@ -13,11 +13,15 @@ use datafusion_table_providers::{
 
 use super::common;
 
-/// `timestamptz`, with its precisions.
-const TYPES: [&str; 4] = [
+/// Every type `PostgreSQL` has for a timestamp, with its precisions.
+const TYPES: [&str; 8] = [
+    "timestamp",
     "timestamptz",
+    "timestamp(0)",
     "timestamptz(0)",
+    "timestamp(3)",
     "timestamptz(3)",
+    "timestamp(6)",
     "timestamptz(6)",
 ];
 
@@ -47,7 +51,7 @@ const NOT_HELD: [(&str, &str); 8] = [
     ("294276-12-31", "after the year 262142"),
 ];
 
-/// A `timestamptz` reads as `PostgreSQL` has it, before 1970 too, and one that
+/// A `timestamp` or `timestamptz` reads as `PostgreSQL` has it, before 1970 too, and one that
 /// Arrow cannot hold fails the query with its column's name. It used to read as 1970-01-01.
 #[tokio::test]
 async fn timestamps_read_as_the_server_has_them_or_fail() {
@@ -107,7 +111,7 @@ async fn timestamps_read_as_the_server_has_them_or_fail() {
         );
     }
 
-    for pg_type in ["timestamptz"] {
+    for pg_type in ["timestamp", "timestamptz"] {
         for (value, shown) in NOT_HELD {
             // Not the first row, which decides the column's type.
             let sql = format!(

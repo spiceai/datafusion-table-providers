@@ -25,7 +25,6 @@ use geo_types::geometry::Point;
 use rust_decimal::Decimal;
 use sea_query::{Alias, ColumnType, SeaRc};
 use snafu::prelude::*;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::types::FromSql;
 use tokio_postgres::types::Kind;
 use tokio_postgres::{types::Type, Row};
@@ -715,23 +714,14 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         .fail();
                     };
                     let v = row
-                        .try_get::<usize, Option<SystemTime>>(i)
+                        .try_get::<usize, Option<TimestampFromSql>>(i)
                         .with_context(|_| FailedToGetRowValueSnafu {
                             pg_type: Type::TIMESTAMP,
                         })?;
-
-                    match v {
-                        Some(v) => {
-                            if let Ok(v) = v.duration_since(UNIX_EPOCH) {
-                                let timestamp: i64 = v
-                                    .as_nanos()
-                                    .try_into()
-                                    .context(FailedToConvertU128toI64Snafu)?;
-                                builder.append_value(timestamp);
-                            }
-                        }
-                        None => builder.append_null(),
-                    }
+                    let nanoseconds = v
+                        .map(|v| v.nanoseconds(&Type::TIMESTAMP, &column_names[i]))
+                        .transpose()?;
+                    builder.append_option(nanoseconds);
                 }
                 Type::TIMESTAMPTZ => {
                     let v = row
@@ -1231,7 +1221,6 @@ fn map_column_type_to_data_type(column_type: &Type, field_name: &str) -> Result<
             TimeUnit::Nanosecond,
             Some(Arc::from("UTC")),
         ))),
-        // We get a SystemTime that we can always convert into milliseconds
         Type::TIMESTAMP => Ok(Some(DataType::Timestamp(TimeUnit::Nanosecond, None))),
         Type::DATE => Ok(Some(DataType::Date32)),
         Type::TIME => Ok(Some(DataType::Time64(TimeUnit::Nanosecond))),
@@ -1438,8 +1427,8 @@ impl<'a> FromSql<'a> for IntervalFromSql {
     }
 }
 
-// timestamptz_send - Postgres C (https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/timestamp.c)
-/// The microseconds since 2000-01-01, in UTC. The infinities are the ends
+// timestamp_send and timestamptz_send - Postgres C (https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/timestamp.c)
+/// The microseconds since 2000-01-01, in UTC for a `timestamptz`. The infinities are the ends
 /// of the range.
 struct TimestampFromSql(i64);
 
@@ -1481,7 +1470,7 @@ impl<'a> FromSql<'a> for TimestampFromSql {
     }
 
     fn accepts(ty: &Type) -> bool {
-        matches!(*ty, Type::TIMESTAMPTZ)
+        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ)
     }
 }
 
@@ -1984,7 +1973,7 @@ mod tests {
         words.iter().flat_map(|word| word.to_be_bytes()).collect()
     }
 
-    /// The bytes are what `timestamptz_send` gives on `PostgreSQL` 18, and
+    /// The bytes are what `timestamptz_send` and `timestamp_send` give on `PostgreSQL` 18, and
     /// the nanoseconds what its `extract(epoch FROM …)` gives.
     #[test]
     fn a_timestamp_is_read_exactly_or_refused() {
@@ -1994,7 +1983,7 @@ mod tests {
                 .expect("eight bytes")
                 .nanoseconds(pg_type, "at")
         };
-        for pg_type in [Type::TIMESTAMPTZ] {
+        for pg_type in [Type::TIMESTAMP, Type::TIMESTAMPTZ] {
             for (micros, nanos) in [
                 (0, 946_684_800_000_000_000),
                 (-1, 946_684_799_999_999_000),
@@ -2030,7 +2019,7 @@ mod tests {
                 );
             }
         }
-        assert!(TimestampFromSql::from_sql(&Type::TIMESTAMPTZ, &[0; 7]).is_err());
+        assert!(TimestampFromSql::from_sql(&Type::TIMESTAMP, &[0; 7]).is_err());
     }
 
     #[test]
