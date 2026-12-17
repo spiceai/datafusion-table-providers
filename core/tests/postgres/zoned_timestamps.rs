@@ -9,12 +9,14 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::{
     array::RecordBatch,
+    datatypes::{DataType, Field, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
 use bollard::models::HealthConfig;
 use chrono::TimeZone;
 use datafusion::{
-    datasource::MemTable, execution::context::SessionContext, physical_plan::displayable,
+    catalog::TableProvider, datasource::MemTable, execution::context::SessionContext,
+    physical_plan::displayable,
 };
 use datafusion_table_providers::{
     postgres::PostgresTableFactory, sql::db_connection_pool::postgrespool::PostgresConnectionPool,
@@ -101,12 +103,16 @@ enum Outcome {
 
 impl Tables {
     async fn new(pool: PostgresConnectionPool, table: &str) -> Self {
-        let federated =
-            SessionContext::new_with_state(datafusion_federation::default_session_state());
         let provider = PostgresTableFactory::new(Arc::new(pool))
             .table_provider(table.into())
             .await
             .expect("table provider");
+        Self::of(provider).await
+    }
+
+    async fn of(provider: Arc<dyn TableProvider>) -> Self {
+        let federated =
+            SessionContext::new_with_state(datafusion_federation::default_session_state());
         federated
             .register_table("t", Arc::clone(&provider))
             .expect("register");
@@ -622,5 +628,116 @@ async fn an_engine_that_is_not_postgres_keeps_zoned_timestamps_local() {
     let sent = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-13T00:00:00Z'";
     let checked = tables.check(sent).await.expect(sent);
     assert_eq!(checked.outcome, Outcome::Pushed, "{}", checked.plan);
+    container.remove().await.expect("remove container");
+}
+
+/// Text with an offset, a cast that loses digits, and a column declared in a zone. Each row is
+/// chosen so that a constant read without its offset gives another answer.
+#[tokio::test]
+async fn text_with_an_offset_matches_datafusion() {
+    let port = crate::get_random_port();
+    let container = common::start_postgres_docker_container("postgres:18", port, None)
+        .await
+        .expect("container");
+    for session_zone in ["Asia/Seoul", "UTC"] {
+        let writer = pool(port).await;
+        writer
+            .connect_direct()
+            .await
+            .expect("connect")
+            .conn
+            .batch_execute(&format!(
+                "ALTER ROLE postgres SET timezone = '{session_zone}';
+                 DROP TABLE IF EXISTS offsets;
+                 CREATE TABLE offsets (id bigint, ts timestamptz, nts timestamp, txt text);
+                 INSERT INTO offsets VALUES
+                 (1, '2026-12-04 15:00:00.5+00', '2026-12-04 15:00', '2026-12-05T00:00:00+09:00'),
+                 (2, '2026-12-04 15:00:00.7+00', '2026-12-05 01:00', '2026-12-05 00:00:00'),
+                 (3, '2026-12-05 01:00:00+00', '2026-12-06 00:00', '2026-12-05'),
+                 (4, '1969-12-31 23:59:59.5+00', '1969-12-31 23:59:59.5', '1969-12-31T19:00:00-05:00'),
+                 (5, NULL, NULL, NULL);"
+            ))
+            .await
+            .expect("create");
+        let tables = Tables::new(pool(port).await, "offsets").await;
+        let (pushed, split) = (Outcome::Pushed, Outcome::Split);
+        for (query, outcome) in [
+            ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05T00:00:00.6+09:00'", pushed),
+            ("SELECT id FROM t WHERE nts = '2026-12-05T00:00:00+09:00'", pushed),
+            ("SELECT id FROM t WHERE nts = '2026-12-05T10:00:00+09:00'", pushed),
+            ("SELECT id, CAST(txt AS TIMESTAMP) AS x, CAST(txt AS DATE) AS y FROM t", pushed),
+            ("SELECT id FROM t WHERE nts >= CAST(txt AS TIMESTAMP)", pushed),
+            (
+                "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d, count(*) FROM t \
+                 WHERE nts >= CAST(txt AS TIMESTAMP) GROUP BY 1",
+                pushed,
+            ),
+            (
+                "SELECT id FROM t \
+                 WHERE nts = CAST(CAST('2026-12-05T00:00:00+09:00' AS VARCHAR) AS TIMESTAMP)",
+                pushed,
+            ),
+            ("SELECT id FROM t WHERE '2026-12-05T01:00:00+09:00' IN (SELECT nts FROM t)", split),
+            ("SELECT id FROM t WHERE '2026-12-05T00:00:00+09:00' = ANY (SELECT nts FROM t)", split),
+            (
+                "SELECT id, lag(nts, 1, '2026-12-05T00:00:00+09:00') OVER (ORDER BY id) AS p FROM t",
+                split,
+            ),
+            (
+                "SELECT id FROM t WHERE CAST(ts AS DATE) BETWEEN '2026-12-05T12:00:00+09:00' AND nts",
+                split,
+            ),
+            (
+                "SELECT id FROM t WHERE CAST(ts AS DATE) BETWEEN '2026-12-05T12:00:00+09:00' AND ts",
+                split,
+            ),
+            ("SELECT nts FROM t UNION ALL SELECT '2026-12-05T00:00:00+09:00' FROM t", pushed),
+            (
+                "SELECT id FROM t WHERE CAST(ts AS TIMESTAMP(0)) = TIMESTAMP '2026-12-04 15:00:00'",
+                split,
+            ),
+            (
+                "SELECT CAST(ts AS TIMESTAMP(0) WITH TIME ZONE) AS s, count(*) FROM t GROUP BY 1",
+                split,
+            ),
+            (
+                "SELECT arrow_cast(ts, 'Timestamp(Second, Some(\"Asia/Seoul\"))') AS s, count(*) \
+                 FROM t GROUP BY 1",
+                split,
+            ),
+        ] {
+            let checked = match tables.check(query).await {
+                Ok(checked) => checked,
+                Err(failure) => panic!("sessions in {session_zone}: {failure}"),
+            };
+            assert_eq!(checked.outcome, outcome, "{query}\n{}", checked.plan);
+        }
+
+        let fields = ["id", "ts"].map(|name| {
+            let data_type = match name {
+                "id" => DataType::Int64,
+                _ => DataType::Timestamp(TimeUnit::Nanosecond, Some("+09:00".into())),
+            };
+            Field::new(name, data_type, true)
+        });
+        let declared = PostgresTableFactory::new(Arc::new(pool(port).await))
+            .table_provider_with_schema("offsets".into(), Arc::new(Schema::new(fields.to_vec())))
+            .expect("table provider");
+        let tables = Tables::of(declared).await;
+        for query in [
+            "SELECT count(*) AS n FROM t",
+            "SELECT id, ts FROM t WHERE ts >= '2026-12-05 00:00:00.6' ORDER BY ts",
+            "SELECT date_trunc('day', ts) AS d, max(ts) FROM t GROUP BY 1",
+        ] {
+            // A plain scan gives such a column the type it has in the server.
+            let (expected, _) = Tables::run(&tables.local, query).await.expect(query);
+            let (actual, plan) = Tables::run(&tables.federated, query).await.expect(query);
+            same_answer(query, &expected, &actual, &plan).expect(query);
+            assert!(
+                plan.contains("base_sql") && !plan.contains("Aggregate"),
+                "{plan}"
+            );
+        }
+    }
     container.remove().await.expect("remove container");
 }

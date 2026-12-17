@@ -71,6 +71,7 @@ const TIMEZONE: &str = "timezone";
 /// `coalesce(value)`: the value itself. It carries `DataFusion`'s type and column name for an
 /// instant the engine has as a plain `timestamptz`.
 const SAME_INSTANT: &str = "coalesce";
+const INSTANT_OF_TEXT: &str = "timestamptz";
 
 /// `width_bucket(value, thresholds)`: how many of the sorted thresholds are not above it.
 const LOOKUP: &str = "width_bucket";
@@ -490,7 +491,7 @@ impl ZonedTimestamps {
     /// named zone go. `false` for a plan [`Self::optimizer_rule`] has not rewritten.
     #[must_use]
     pub fn supports_plan(&self, plan: &LogicalPlan) -> bool {
-        offsets_are_applied(plan).unwrap_or(false)
+        offsets_are_applied(plan, self.allowed).unwrap_or(false)
             && match mentions_a_zone(plan) {
                 Ok(false) => true,
                 Ok(true) => self.is_rewritten(plan).unwrap_or(false),
@@ -505,7 +506,7 @@ impl ZonedTimestamps {
         // The optimizer offers a filter with the table's alias on its columns, which the
         // table does not know. A scan reads one table, so the name alone finds the column.
         let unqualified = unnormalize_col(filter.clone());
-        let applied = apply_offsets_in(unqualified, schema, false).ok()?;
+        let applied = apply_offsets_in(unqualified, schema, false, self.allowed).ok()?;
         if applied.incomplete {
             return None;
         }
@@ -678,14 +679,9 @@ fn supports_node(node: &LogicalPlan) -> bool {
         | LogicalPlan::Limit(_)
         | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::EmptyRelation(_)
-        | LogicalPlan::Distinct(Distinct::All(_)) => true,
-        // `PostgreSQL` has no column in a zone of its own, so a scan has none either.
-        LogicalPlan::TableScan(scan) => scan
-            .source
-            .schema()
-            .fields()
-            .iter()
-            .all(|field| zone_of(field.data_type()).is_none()),
+        | LogicalPlan::Distinct(Distinct::All(_))
+        // A table can be declared with a column in a zone. It is a `timestamptz`, the instant.
+        | LogicalPlan::TableScan(_) => true,
         // Equal types on each side, so no arm is cast on the way out.
         LogicalPlan::Union(union) => union.inputs.iter().all(|input| {
             input.schema().fields().len() == union.schema.fields().len()
@@ -792,7 +788,7 @@ fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             // The zone can be in the function's text, or in the session it was made for. One
             // whose type is not known gets the closer look.
             Expr::ScalarFunction(function) => {
-                text_in_place(function).is_none() && is_marker(function)
+                is_marker(function) && !replaces_text(function)
                     || node
                         .get_type(schema)
                         .map_or(true, |data_type| holds_a_zone(&data_type))
@@ -819,17 +815,19 @@ impl OptimizerRule for RewriteZonedTimestamps {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        apply_offsets(plan)?.result.transform_data(|plan| {
-            if !mentions_a_zone(&plan)? {
-                return Ok(Transformed::no(plan));
-            }
-            plan.transform_down(|node| {
-                Ok(self
-                    .0
-                    .rewrite_node(&node)?
-                    .unwrap_or_else(|| Transformed::no(node)))
+        apply_offsets(plan, self.0.allowed)?
+            .result
+            .transform_data(|plan| {
+                if !mentions_a_zone(&plan)? {
+                    return Ok(Transformed::no(plan));
+                }
+                plan.transform_down(|node| {
+                    Ok(self
+                        .0
+                        .rewrite_node(&node)?
+                        .unwrap_or_else(|| Transformed::no(node)))
+                })
             })
-        })
     }
 }
 
@@ -1694,11 +1692,24 @@ pub(super) fn in_place_of_text(name: String, text: ScalarValue) -> Expr {
 }
 
 /// The constant in a call that [`in_place_of_text`] made.
-fn text_in_place(function: &ScalarFunction) -> Option<&Expr> {
+pub(super) fn text_in_place(function: &ScalarFunction) -> Option<&Expr> {
     let remote = function.func.inner().downcast_ref::<RemoteFunction>()?;
     matches!(remote.returns, Returns::Text { .. })
         .then(|| function.args.first())
         .flatten()
+}
+
+/// The instant that `text`, which is no constant, is in UTC or in the offset it carries. The
+/// unparser writes a cast to a `timestamptz` for a timestamp only.
+pub(super) fn instant_of_text(text: Expr) -> Expr {
+    let name = text.schema_name().to_string();
+    marker(INSTANT_OF_TEXT, Some(Arc::from("UTC")), name, vec![text])
+}
+
+/// Whether `function` is one that [`in_place_of_text`] or [`instant_of_text`] made, which have
+/// no part in a zone.
+fn replaces_text(function: &ScalarFunction) -> bool {
+    text_in_place(function).is_some() || function.func.name() == INSTANT_OF_TEXT
 }
 
 /// Whether this rule wrote `function`. It then only ever runs in the engine.
@@ -1803,6 +1814,11 @@ mod tests {
 
     async fn plan(sql: &str) -> LogicalPlan {
         let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC")));
+        let at = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("Asia/Seoul")));
+        let declared = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("at", at, true),
+        ]);
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("ts", utc, true),
@@ -1810,6 +1826,8 @@ mod tests {
         ]);
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(EmptyTable::new(Arc::new(schema))))
+            .expect("register");
+        ctx.register_table("declared", Arc::new(EmptyTable::new(Arc::new(declared))))
             .expect("register");
         ctx.sql(sql).await.expect("plan").logical_plan().clone()
     }
@@ -2086,12 +2104,74 @@ mod tests {
             format!("SELECT count(*) FILTER (WHERE nts < '{seoul}') FROM t"),
             "SELECT id FROM t WHERE nts < '2026-12-05T00:00:00.0000005+09:00'".to_string(),
             "SELECT CAST('2026-12-05T00:00:00.0000005+09:00' AS TIMESTAMP) AS x FROM t".to_string(),
+            // An operand of an expression that is not listed, or of one whose operands
+            // `PostgreSQL` compares in different types.
+            format!("SELECT id FROM t WHERE '{seoul}' IN (SELECT nts FROM t)"),
+            format!("SELECT id FROM t WHERE '{seoul}' = ANY (SELECT nts FROM t)"),
+            format!("SELECT lag(nts, 1, '{seoul}') OVER (ORDER BY id) AS p FROM t"),
+            format!("SELECT id FROM t WHERE CAST(ts AS DATE) BETWEEN '{seoul}' AND nts"),
+            format!("SELECT id FROM t WHERE CAST(ts AS DATE) BETWEEN '{seoul}' AND ts"),
+            format!("SELECT nts FROM t UNION ALL SELECT '{seoul}' FROM t"),
+            // The unparser would leave out the precision.
+            "SELECT id FROM t WHERE CAST(ts AS TIMESTAMP(0)) = nts".to_string(),
+            "SELECT CAST(nts AS TIMESTAMP(3)) AS s FROM t".to_string(),
+            "SELECT CAST(ts AS TIMESTAMP(0) WITH TIME ZONE) AS s FROM t".to_string(),
+            "SELECT arrow_cast(ts, 'Timestamp(Second, Some(\"Asia/Seoul\"))') AS s FROM t"
+                .to_string(),
+            "SELECT TIMESTAMP(0) '2026-12-05 00:00:00.5' AS s FROM t".to_string(),
         ] {
             assert_eq!(
                 sent(&ZonedTimestamps::postgres(), &sql).await,
                 None,
                 "{sql}"
             );
+        }
+    }
+
+    /// Text that is no constant goes through a `timestamptz`, which has the offset applied.
+    #[tokio::test]
+    async fn text_with_an_offset_is_read_as_a_timestamptz() {
+        for (cast, sent_as) in [
+            (
+                "CAST(CAST(id AS VARCHAR) AS TIMESTAMP)",
+                r#"CAST(timestamptz(CAST("t"."id" AS VARCHAR)) AS TIMESTAMP)"#,
+            ),
+            (
+                "CAST(CAST('2026-12-05T00:00:00+09:00' AS VARCHAR) AS DATE)",
+                "CAST(timestamptz(CAST('2026-12-05T00:00:00+09:00' AS VARCHAR)) AS DATE)",
+            ),
+            ("CAST(ts AS DATE)", r#"CAST("t"."ts" AS DATE)"#),
+            ("CAST(nts AS TIMESTAMP)", r#""t"."nts""#),
+        ] {
+            for sql in [
+                format!("SELECT id FROM t WHERE {cast} IS NOT NULL"),
+                format!("SELECT {cast} FROM t"),
+            ] {
+                let on_postgres = sent(&ZonedTimestamps::postgres(), &sql).await.expect(&sql);
+                assert!(on_postgres.contains(sent_as), "{sql}\n{on_postgres}");
+                // Not every engine has the function.
+                let elsewhere = sent(&ZonedTimestamps::default(), &sql).await;
+                let expected = (!sent_as.contains("timestamptz")).then_some(on_postgres);
+                assert_eq!(elsewhere, expected, "{sql}");
+            }
+        }
+    }
+
+    /// A table can be declared with a zone of its own for a `timestamptz` column.
+    #[tokio::test]
+    async fn a_declared_zone_is_an_instant() {
+        let zones = ZonedTimestamps::postgres();
+        for (sql, expected) in [
+            (
+                "SELECT count(*) AS n FROM declared",
+                r#"SELECT count(1) AS "n" FROM "declared""#,
+            ),
+            (
+                "SELECT id, at FROM declared WHERE at >= '2026-12-05 00:00:00' ORDER BY at",
+                r#"SELECT "declared"."id", "declared"."at" FROM "declared" WHERE ("declared"."at" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)) ORDER BY "declared"."at" ASC NULLS LAST"#,
+            ),
+        ] {
+            assert_eq!(sent(&zones, sql).await.as_deref(), Some(expected), "{sql}");
         }
     }
 

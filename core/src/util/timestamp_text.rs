@@ -1,10 +1,13 @@
-//! Constants written as text with an offset from UTC.
+//! Text with an offset from UTC that is read as a timestamp or a date.
 //!
 //! `DataFusion` reads `'2026-12-05 00:00:00+09:00'` as 15:00 of the day before, in UTC, for a
 //! `timestamp` and a `date` too, and it types `TIMESTAMPTZ '…'` as a `timestamp`. `PostgreSQL`
 //! applies the offset only for a `timestamptz`. For the other two it ignores the offset and
-//! takes the day and the time as written. So a plan is sent with the text of what `DataFusion`
-//! reads.
+//! takes the day and the time as written. So a constant is sent as the text of what
+//! `DataFusion` reads, and any other text is made a `timestamptz` first, which a session in UTC
+//! reads as `DataFusion` does.
+//!
+//! A cast to whole seconds or milliseconds stays local: the unparser leaves out the precision.
 
 use chrono::Datelike;
 use datafusion::{
@@ -13,32 +16,41 @@ use datafusion::{
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
         DFSchema, Result, ScalarValue,
     },
-    logical_expr::{Case, Expr, ExprSchemable, LogicalPlan, Operator},
+    logical_expr::{
+        expr::{InSubquery, SetComparison},
+        Case, Cast, Expr, ExprSchemable, LogicalPlan, Operator, TryCast, Union,
+    },
 };
 
-use super::{supported_functions::expression_scope, zoned_timestamps::in_place_of_text};
+use super::{
+    supported_functions::expression_scope,
+    zoned_timestamps::{in_place_of_text, instant_of_text, text_in_place},
+};
 
 /// The functions that read text next to a timestamp as one.
 const ONE_TYPE: [&str; 5] = ["coalesce", "date_bin", "greatest", "least", "nullif"];
 
-/// A plan or an expression, with the offset applied of each constant the engine would ignore
-/// it in.
+/// A plan or an expression, with the offsets applied that the engine would ignore.
 pub(super) struct Applied<T> {
     pub result: Transformed<T>,
-    /// Whether a constant is left that the engine reads as another time.
+    /// Whether something is left that the engine reads as another time.
     pub incomplete: bool,
 }
 
-/// Applies the offsets in `plan`.
-pub(super) fn apply_offsets(plan: LogicalPlan) -> Result<Applied<LogicalPlan>> {
+/// Applies the offsets in `plan`. Only `is_postgres` can be sent the cast of text that is no
+/// constant.
+pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Applied<LogicalPlan>> {
     let mut incomplete = false;
-    if !has_an_offset(&plan)? {
+    if !may_hold_an_offset(&plan)? {
         return Ok(Applied {
             result: Transformed::no(plan),
             incomplete,
         });
     }
     let result = plan.transform_down_with_subqueries(|node| {
+        if let LogicalPlan::Union(union) = &node {
+            incomplete |= mixes_text_and_time(union);
+        }
         let schema = expression_scope(&node);
         // The columns of the other nodes are named after their expressions.
         let keeps_names = !matches!(
@@ -52,8 +64,8 @@ pub(super) fn apply_offsets(plan: LogicalPlan) -> Result<Applied<LogicalPlan>> {
         node.map_expressions(|expr| {
             let before = keeps_names.then(|| (expr.clone(), expr.schema_name().to_string()));
             let applied = match &schema {
-                Some(schema) => apply_offsets_in(expr, schema, keeps_names),
-                None => apply_offsets_in(expr, &DFSchema::empty(), keeps_names),
+                Some(schema) => apply_offsets_in(expr, schema, keeps_names, is_postgres),
+                None => apply_offsets_in(expr, &DFSchema::empty(), keeps_names, is_postgres),
             }?;
             incomplete |= applied.incomplete;
             match before {
@@ -70,21 +82,40 @@ pub(super) fn apply_offsets(plan: LogicalPlan) -> Result<Applied<LogicalPlan>> {
 }
 
 /// Whether [`apply_offsets`] has nothing left to do in `plan`, and left nothing.
-pub(super) fn offsets_are_applied(plan: &LogicalPlan) -> Result<bool> {
-    if !has_an_offset(plan)? {
+pub(super) fn offsets_are_applied(plan: &LogicalPlan, is_postgres: bool) -> Result<bool> {
+    if !may_hold_an_offset(plan)? {
         return Ok(true);
     }
-    let applied = apply_offsets(plan.clone())?;
+    let applied = apply_offsets(plan.clone(), is_postgres)?;
     Ok(!applied.result.transformed && !applied.incomplete)
 }
 
-/// Whether any text in `plan` is a time with an offset, whatever it is used for.
-fn has_an_offset(plan: &LogicalPlan) -> Result<bool> {
+/// Whether a column is text in one arm, where a constant is read in the type of the others.
+fn mixes_text_and_time(union: &Union) -> bool {
+    (0..union.schema.fields().len()).any(|column| {
+        let has = |is: fn(&DataType) -> bool| {
+            let mut arms = union.inputs.iter().map(|arm| arm.schema().fields());
+            arms.any(|fields| fields.get(column).is_some_and(|f| is(f.data_type())))
+        };
+        has(is_text) && has(ignores_offsets)
+    })
+}
+
+/// Whether there is anything in `plan` for [`Offsets`] to look at.
+fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
     let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
-            found = expr.exists(|expr| Ok(text_in_utc(expr, &timestamp).is_some()))?;
+            found = expr.exists(|expr| {
+                Ok(match expr {
+                    Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                        is_coarse(field.data_type())
+                            || (ignores_offsets(field.data_type()) && !is_constant(expr))
+                    }
+                    expr => text_in_utc(expr, &timestamp).is_some(),
+                })
+            })?;
             Ok(if found {
                 TreeNodeRecursion::Stop
             } else {
@@ -101,10 +132,12 @@ pub(super) fn apply_offsets_in(
     expr: Expr,
     schema: &DFSchema,
     keeps_names: bool,
+    is_postgres: bool,
 ) -> Result<Applied<Expr>> {
     let mut offsets = Offsets {
         schema,
         keeps_names,
+        is_postgres,
         incomplete: false,
     };
     let result = expr.transform_down(|mut expr| {
@@ -123,6 +156,7 @@ pub(super) fn apply_offsets_in(
 struct Offsets<'a> {
     schema: &'a DFSchema,
     keeps_names: bool,
+    is_postgres: bool,
     incomplete: bool,
 }
 
@@ -131,11 +165,8 @@ impl Offsets<'_> {
     /// there are any.
     fn apply_under(&mut self, expr: &mut Expr) -> bool {
         match expr {
-            Expr::Cast(cast) if ignores_offsets(cast.field.data_type()) => {
-                self.apply(&mut cast.expr, cast.field.data_type())
-            }
-            Expr::TryCast(cast) if ignores_offsets(cast.field.data_type()) => {
-                self.apply(&mut cast.expr, cast.field.data_type())
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                self.apply_in_cast(expr, field.data_type())
             }
             Expr::BinaryExpr(binary) if is_comparison(binary.op) => {
                 self.apply_beside(vec![&mut *binary.left, &mut *binary.right])
@@ -171,23 +202,94 @@ impl Offsets<'_> {
             Expr::ScalarFunction(function) if ONE_TYPE.contains(&function.func.name()) => {
                 self.apply_beside(function.args.iter_mut().collect())
             }
-            _ => false,
+            expr => {
+                self.incomplete |= self.may_ignore_an_offset(expr);
+                false
+            }
         }
+    }
+
+    /// Applies the offsets of `expr`, which is cast to `data_type`.
+    fn apply_in_cast(&mut self, expr: &mut Expr, data_type: &DataType) -> bool {
+        if !ignores_offsets(data_type) && !is_coarse(data_type) {
+            return false;
+        }
+        let Ok(from) = expr.get_type(self.schema) else {
+            self.incomplete = true;
+            return false;
+        };
+        let is_exact = match from {
+            DataType::Timestamp(from, _) => {
+                !matches!(data_type, DataType::Timestamp(to, _) if *to < from)
+            }
+            ref from => !is_text(from),
+        };
+        if is_coarse(data_type) && !is_exact {
+            self.incomplete = true;
+            return false;
+        }
+        if !is_text(&from) || !ignores_offsets(data_type) {
+            return false;
+        }
+        if is_constant(expr) {
+            return self.apply(expr, data_type);
+        }
+        if !self.is_postgres {
+            self.incomplete = true;
+            return false;
+        }
+        *expr = instant_of_text(std::mem::take(expr));
+        true
+    }
+
+    /// Whether an operand of `expr`, which is none of the kinds above, is a constant with an
+    /// offset next to a type the offset is ignored for.
+    fn may_ignore_an_offset(&self, expr: &Expr) -> bool {
+        let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let ignores = |expr: &Expr| {
+            expr.get_type(self.schema)
+                .map_or(true, |data_type| ignores_offsets(&data_type))
+        };
+        let in_subquery = match expr {
+            Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. }) => subquery
+                .subquery
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| ignores_offsets(field.data_type())),
+            _ => false,
+        };
+        let (mut is_constant, mut is_ignored) = (false, in_subquery);
+        // The closure never fails.
+        let _ = expr.apply_children(|child| {
+            is_constant |= text_in_utc(child, &timestamp).is_some();
+            is_ignored |= ignores(child);
+            Ok(TreeNodeRecursion::Continue)
+        });
+        is_constant && (is_ignored || ignores(expr))
     }
 
     /// Applies the offsets of the constants among `operands`, which both engines read in the
     /// type of the others.
     fn apply_beside(&mut self, operands: Vec<&mut Expr>) -> bool {
-        let types = operands.iter().filter_map(|operand| {
-            let data_type = operand.get_type(self.schema).ok()?;
-            ignores_offsets(&data_type).then_some(data_type)
-        });
-        // A date next to a timestamp is compared as one.
-        let Some(data_type) = types.max_by_key(|data_type| *data_type != DataType::Date32) else {
+        let types: Vec<_> = operands
+            .iter()
+            .filter_map(|operand| operand.get_type(self.schema).ok())
+            .collect();
+        let Some(data_type) = types.iter().find(|data_type| ignores_offsets(data_type)) else {
             return false;
         };
+        // `DataFusion` compares all of them as timestamps, and `PostgreSQL` each pair on its own.
+        let has = |is: fn(&DataType) -> bool| types.iter().any(is);
+        if has(|of| *of == DataType::Date32) && has(|of| matches!(of, DataType::Timestamp(..))) {
+            self.incomplete |= operands
+                .iter()
+                .any(|operand| text_in_utc(operand, data_type).is_some());
+            return false;
+        }
         operands.into_iter().fold(false, |changed, operand| {
-            self.apply(operand, &data_type) || changed
+            self.apply(operand, data_type) || changed
         })
     }
 
@@ -272,6 +374,31 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
 /// Whether `PostgreSQL` ignores an offset in text it reads as a `data_type`.
 fn ignores_offsets(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Timestamp(_, None) | DataType::Date32)
+}
+
+/// Whether a timestamp loses digits that `PostgreSQL` holds in a cast to `data_type`.
+fn is_coarse(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)
+    )
+}
+
+/// Whether `expr` is a constant, or stands in for one.
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) => true,
+        Expr::ScalarFunction(function) => text_in_place(function).is_some(),
+        _ => false,
+    }
+}
+
+fn is_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::Dictionary(_, value) => is_text(value),
+        _ => false,
+    }
 }
 
 fn is_comparison(op: Operator) -> bool {
