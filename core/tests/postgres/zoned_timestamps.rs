@@ -427,6 +427,13 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         // no row, whatever the instants: New York never skips or repeats a midnight
         format!("SELECT id FROM t WHERE extract(hour FROM date_trunc('{unit}', ({any}) AT TIME ZONE 'America/New_York')) <> 0"),
         format!("SELECT count(*) AS n FROM (SELECT date_trunc('{unit}', x AT TIME ZONE 'America/New_York') AS d FROM (SELECT {any} AS x FROM t) s) r WHERE extract(hour FROM d) <> 0"),
+        format!("SELECT id FROM t GROUP BY id HAVING extract(hour FROM date_trunc('{unit}', max({any}) AT TIME ZONE 'America/New_York')) <> 0"),
+        format!("SELECT count(*) AS n FROM (SELECT date_trunc('{unit}', first_value({any}) OVER (PARTITION BY id ORDER BY id) AT TIME ZONE 'America/New_York') AS d FROM t) r WHERE extract(hour FROM d) <> 0"),
+        format!("SELECT id, extract(hour FROM date_trunc('{unit}', first_value({any}) OVER (PARTITION BY id ORDER BY id) AT TIME ZONE 'America/New_York')) AS h FROM t"),
+        // the same without a volatile value
+        format!("SELECT id % 50 AS k, {d} AS d FROM (SELECT id, max(ts) AS ts FROM t GROUP BY id) s"),
+        format!("SELECT id % 50 AS k, date_trunc('{unit}', max(ts) AT TIME ZONE '{zone}') AS d FROM t GROUP BY 1"),
+        format!("SELECT id, date_trunc('{unit}', min(ts) OVER (PARTITION BY id % 50) AT TIME ZONE '{zone}') AS d FROM t"),
     ]
     .into()
 }

@@ -28,6 +28,7 @@
 //! listed keeps the plan local.
 
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
 };
@@ -298,32 +299,72 @@ fn interval(seconds: Expr) -> Expr {
 
 /// `expr`, which reads or writes a local time, if it may repeat the value it does so for.
 ///
-/// The SQL names that value once to look up the offset and again to apply it. So it has to be
-/// the same in every place, which a volatile function or a subquery with a `LIMIT` is not. And
-/// a local time of a local time of a local time repeats what it is made of each time, with up
-/// to 12 KB of offsets in every copy.
+/// The SQL names that value once to look up the offset and again to apply it, so it has to be
+/// the same in every place: see [`is_steady`]. And a local time of a local time of a local
+/// time repeats what it is made of each time, with up to 12 KB of offsets in every copy.
 fn repeatable(expr: Expr) -> std::result::Result<Expr, Refused> {
     const MOST_LOOKUPS: usize = 48;
     let mut lookups = 0;
-    let mut same_in_each_place = true;
     let walked = expr.apply(|node| {
         if let Expr::ScalarFunction(function) = node {
             lookups += usize::from(is_marker(function) && function.func.name() == LOOKUP);
         }
-        same_in_each_place &= !node.is_volatile_node()
-            && !matches!(
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if walked.is_err() || lookups > MOST_LOOKUPS || !is_steady(&expr) {
+        return Err(Refused);
+    }
+    Ok(expr)
+}
+
+/// Whether `expr` has the same value wherever one statement repeats it. A volatile function
+/// does not, and a subquery with a `LIMIT` may not.
+fn is_steady(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(node.is_volatile_node()
+            || matches!(
                 node,
                 Expr::ScalarSubquery(_)
                     | Expr::InSubquery(_)
                     | Expr::Exists(_)
                     | Expr::SetComparison(_)
-            );
-        Ok(TreeNodeRecursion::Continue)
+            ))
+    })
+    .is_ok_and(|unsteady| !unsteady)
+}
+
+/// Whether every column that reaches `node` is steady.
+///
+/// The SQL can hold what a column is made of in place of its name: the unparser writes out an
+/// aggregate or a window function wherever a plan names its column, and the engine may do so
+/// for a derived table. Nodes that only choose or order rows make no column.
+fn has_steady_inputs(node: &LogicalPlan) -> bool {
+    let mut steady = true;
+    let walked = node.inputs().into_iter().try_for_each(|input| {
+        input
+            .apply(|node| {
+                if !matches!(
+                    node,
+                    LogicalPlan::Filter(_)
+                        | LogicalPlan::Sort(_)
+                        | LogicalPlan::Limit(_)
+                        | LogicalPlan::Join(_)
+                        | LogicalPlan::TableScan(_)
+                ) {
+                    node.apply_expressions(|expr| {
+                        steady &= is_steady(expr);
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                }
+                Ok(if steady {
+                    TreeNodeRecursion::Continue
+                } else {
+                    TreeNodeRecursion::Stop
+                })
+            })
+            .map(|_| ())
     });
-    if walked.is_err() || !same_in_each_place || lookups > MOST_LOOKUPS {
-        return Err(Refused);
-    }
-    Ok(expr)
+    walked.is_ok() && steady
 }
 
 /// Whether `change` skips the start of a local hour or day together with the time three hours
@@ -412,18 +453,21 @@ impl ZonedTimestamps {
         if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
             return Some(filter.clone());
         }
-        self.rewriter(schema)
+        self.rewriter(schema, None)
             .rewrite(unqualified, Use::Key)
             .ok()
             .filter(|rewritten| rewritten.zone.is_none())
             .map(|rewritten| rewritten.expr)
     }
 
-    fn rewriter<'a>(&'a self, schema: &'a DFSchema) -> Rewriter<'a> {
+    /// A rewriter for the expressions of `node`, or of a filter on a table, in `schema`.
+    fn rewriter<'a>(&'a self, schema: &'a DFSchema, node: Option<&'a LogicalPlan>) -> Rewriter<'a> {
         Rewriter {
             allowed: self.allowed,
             schema,
             keeps_names: false,
+            node,
+            steady_inputs: OnceCell::new(),
         }
     }
 
@@ -432,7 +476,7 @@ impl ZonedTimestamps {
         let mut supported = true;
         plan.apply(|node| {
             supported = supports_node(node)
-                && match self.rewrite_node(node.clone()) {
+                && match self.rewrite_node(node) {
                     Ok(Some(rewritten)) => !rewritten.transformed,
                     _ => false,
                 };
@@ -446,27 +490,27 @@ impl ZonedTimestamps {
     }
 
     /// Rewrites one node's expressions. `None` when one of them has to stay local.
-    fn rewrite_node(&self, node: LogicalPlan) -> Result<Option<Transformed<LogicalPlan>>> {
+    fn rewrite_node(&self, node: &LogicalPlan) -> Result<Option<Transformed<LogicalPlan>>> {
         if let LogicalPlan::Join(join) = node {
-            return Ok(self.rewrite_join(join));
+            return Ok(self.rewrite_join(node, join.clone()));
         }
-        let Some(schema) = expression_scope(&node) else {
+        let Some(schema) = expression_scope(node) else {
             // A node without inputs has nothing in a zone, or it is not one the rule knows.
-            return Ok(Some(Transformed::no(node)));
+            return Ok(Some(Transformed::no(node.clone())));
         };
-        let mut rewriter = self.rewriter(&schema);
-        let kept = match &node {
+        let mut rewriter = self.rewriter(&schema, Some(node));
+        let kept = match node {
             LogicalPlan::Projection(_) => Kept::WithAlias,
             LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => Kept::AsIs,
             _ => Kept::Unused,
         };
         rewriter.keeps_names = matches!(kept, Kept::AsIs);
-        let usage = match &node {
+        let usage = match node {
             LogicalPlan::Sort(_) | LogicalPlan::Filter(_) | LogicalPlan::TableScan(_) => Use::Key,
             _ => Use::Value,
         };
         let mut refused = false;
-        let rewritten = node.map_expressions(|expr| {
+        let rewritten = node.clone().map_expressions(|expr| {
             if refused {
                 return Ok(Transformed::no(expr));
             }
@@ -500,12 +544,13 @@ impl ZonedTimestamps {
     /// instants: a local time equals an instant only in one zone.
     fn rewrite_join(
         &self,
+        node: &LogicalPlan,
         mut join: datafusion::logical_expr::Join,
     ) -> Option<Transformed<LogicalPlan>> {
         let mut changed = false;
         let (left, right) = (
-            self.rewriter(join.left.schema()),
-            self.rewriter(join.right.schema()),
+            self.rewriter(join.left.schema(), Some(node)),
+            self.rewriter(join.right.schema(), Some(node)),
         );
         let mut on = Vec::with_capacity(join.on.len());
         for (l, r) in &join.on {
@@ -522,7 +567,10 @@ impl ZonedTimestamps {
         let filter = match join.filter {
             Some(filter) => {
                 let schema = join.left.schema().join(join.right.schema()).ok()?;
-                let filter = self.rewriter(&schema).rewrite(filter, Use::Key).ok()?;
+                let filter = self
+                    .rewriter(&schema, Some(node))
+                    .rewrite(filter, Use::Key)
+                    .ok()?;
                 changed |= filter.changed;
                 Some(filter.expr)
             }
@@ -709,7 +757,7 @@ impl OptimizerRule for RewriteZonedTimestamps {
         plan.transform_down(|node| {
             Ok(self
                 .0
-                .rewrite_node(node.clone())?
+                .rewrite_node(&node)?
                 .unwrap_or_else(|| Transformed::no(node)))
         })
     }
@@ -740,9 +788,24 @@ struct Rewriter<'a> {
     /// Whether an output is named after the whole expression and cannot be given an alias, so
     /// that a constant has to keep its name too.
     keeps_names: bool,
+    /// The plan node the expressions are of. `None` for a filter on a table.
+    node: Option<&'a LogicalPlan>,
+    /// [`has_steady_inputs`] of `node`, worked out when an expression first asks.
+    steady_inputs: OnceCell<bool>,
 }
 
 impl Rewriter<'_> {
+    /// [`repeatable`], for an expression whose columns come from the inputs of `self.node`.
+    fn repeatable(&self, expr: Expr) -> std::result::Result<Expr, Refused> {
+        let steady = self
+            .steady_inputs
+            .get_or_init(|| self.node.is_none_or(has_steady_inputs));
+        if !steady {
+            return Err(Refused);
+        }
+        repeatable(expr)
+    }
+
     /// Rewrites `expr` from the leaves up, so each node is looked at once.
     fn rewrite(&self, expr: Expr, usage: Use) -> std::result::Result<Rewritten, Refused> {
         let plain = |expr| {
@@ -919,7 +982,7 @@ impl Rewriter<'_> {
             (None, _) => (inner.expr, inner.changed),
             (Some(zone), DataType::Date32) => {
                 let date = local_time(&*self.facts(&zone)?, name, inner.expr);
-                (repeatable(date)?, true)
+                (self.repeatable(date)?, true)
             }
             // Back to UTC, which is the same instant again.
             (Some(_), DataType::Timestamp(_, Some(utc))) => {
@@ -997,7 +1060,7 @@ impl Rewriter<'_> {
         match func.name() {
             // A local time holds the same calendar fields in both engines.
             "date_part" if LOCAL_FIELDS.contains(&unit.as_str()) => Ok(Rewritten {
-                expr: repeatable(Expr::ScalarFunction(ScalarFunction::new_udf(
+                expr: self.repeatable(Expr::ScalarFunction(ScalarFunction::new_udf(
                     func,
                     vec![unit_arg, local_time(&facts, value_name, value)],
                 )))?,
@@ -1049,7 +1112,7 @@ impl Rewriter<'_> {
                     }
                     Starts::Unlike => return Err(Refused),
                 };
-                let expr = repeatable(expr)?;
+                let expr = self.repeatable(expr)?;
                 Ok(Rewritten {
                     expr,
                     zone: Some(zone),
@@ -1791,6 +1854,24 @@ mod tests {
         assert_eq!(sent(&zones, sql).await, None);
     }
 
+    /// Only a value that differs from copy to copy keeps the plan local, not every aggregate,
+    /// window function or `random()` below it.
+    #[tokio::test]
+    async fn a_local_time_of_a_steady_column_is_sent() {
+        let zones = ZonedTimestamps::postgres();
+        for sql in [
+            "SELECT date_trunc('day', max(ts) AT TIME ZONE 'Asia/Seoul') AS d FROM t GROUP BY id",
+            "SELECT id FROM t GROUP BY id \
+             HAVING extract(hour FROM max(ts) AT TIME ZONE 'Asia/Seoul') < 9",
+            "SELECT CAST(min(ts) OVER (PARTITION BY id) AT TIME ZONE 'Asia/Seoul' AS DATE) AS d \
+             FROM t",
+            "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d, count(*) FROM t \
+             WHERE random() < 0.5 GROUP BY 1",
+        ] {
+            assert!(sent(&zones, sql).await.is_some(), "{sql}");
+        }
+    }
+
     #[tokio::test]
     async fn what_is_not_listed_stays_local() {
         let zones = ZonedTimestamps::postgres();
@@ -1809,6 +1890,13 @@ mod tests {
                 .to_string(),
             "date_trunc('day', (SELECT ts FROM t LIMIT 1) AT TIME ZONE 'Asia/Seoul')".to_string(),
             "CAST((SELECT ts FROM t LIMIT 1) AT TIME ZONE 'Asia/Seoul' AS DATE)".to_string(),
+            // The same behind an aggregate or a window, which the SQL writes out for its column.
+            "extract(hour FROM max(CASE WHEN random() < 0.5 THEN ts END) AT TIME ZONE 'Asia/Seoul')"
+                .to_string(),
+            "CAST(max((SELECT ts FROM t LIMIT 1)) AT TIME ZONE 'Asia/Seoul' AS DATE)".to_string(),
+            "date_trunc('day', first_value(CASE WHEN random() < 0.5 THEN ts END) \
+             OVER (ORDER BY id) AT TIME ZONE 'Asia/Seoul')"
+                .to_string(),
             // Each would repeat 5 KB of offsets a hundred times.
             "date_trunc('hour', date_trunc('day', ts AT TIME ZONE 'America/Havana'))".to_string(),
         ] {
@@ -1909,7 +1997,10 @@ mod tests {
         let chain = (1..TERMS).fold(term(0), |chain, id| {
             binary_expr(chain, Operator::Or, term(id))
         });
-        let rewritten = zones.rewriter(&rewriter_schema).rewrite(chain, Use::Key);
+        assert!(is_steady(&chain));
+        let rewritten = zones
+            .rewriter(&rewriter_schema, None)
+            .rewrite(chain, Use::Key);
         let Ok(rewritten) = rewritten else {
             panic!("a chain without a zone is refused");
         };
