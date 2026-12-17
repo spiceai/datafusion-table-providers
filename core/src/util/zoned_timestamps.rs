@@ -22,6 +22,9 @@
 //! text, up to 12 KB for a zone with daylight saving each time a local time is read or
 //! written.
 //!
+//! The rule also applies the offset of a constant such as `TIMESTAMPTZ '… 00:00:00+09:00'`,
+//! for every `PostgreSQL` table: see [`apply_offsets`].
+//!
 //! It is an allow-list. [`ZonedTimestamps::optimizer_rule`] rewrites the expressions it
 //! knows, and [`ZonedTimestamps::supports_plan`] accepts a plan only when nothing is left to
 //! rewrite, so the check and the SQL cannot disagree. An expression or plan node that is not
@@ -58,7 +61,10 @@ use datafusion::{
     optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule},
 };
 
-use super::supported_functions::expression_scope;
+use super::{
+    supported_functions::expression_scope,
+    timestamp_text::{apply_offsets, apply_offsets_in, offsets_are_applied},
+};
 
 /// `timezone(offset, value)`: `PostgreSQL`'s function behind `AT TIME ZONE`.
 const TIMEZONE: &str = "timezone";
@@ -118,7 +124,7 @@ const LAST_YEAR: i32 = 2101;
 #[must_use]
 pub fn offset_changes(zone: Tz) -> Vec<OffsetChange> {
     // Two changes closer than this that cancel out would be missed. The zone table holds
-    // none: `every_offset_change_is_found` compares this with a scan of every hour.
+    // none: `every_offset_change_is_found` scans the zones with the shortest stays.
     const STEP: i64 = 5 * 86_400;
     let year = |year| {
         Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0)
@@ -486,11 +492,12 @@ impl ZonedTimestamps {
     /// named zone go. `false` for a plan [`Self::optimizer_rule`] has not rewritten.
     #[must_use]
     pub fn supports_plan(&self, plan: &LogicalPlan) -> bool {
-        match mentions_a_zone(plan) {
-            Ok(false) => true,
-            Ok(true) => self.is_rewritten(plan).unwrap_or(false),
-            Err(_) => false,
-        }
+        offsets_are_applied(plan).unwrap_or(false)
+            && match mentions_a_zone(plan) {
+                Ok(false) => true,
+                Ok(true) => self.is_rewritten(plan).unwrap_or(false),
+                Err(_) => false,
+            }
     }
 
     /// The form of a scan filter the engine answers as `DataFusion` would, or `None` to keep
@@ -500,12 +507,18 @@ impl ZonedTimestamps {
         // The optimizer offers a filter with the table's alias on its columns, which the
         // table does not know. A scan reads one table, so the name alone finds the column.
         let unqualified = unnormalize_col(filter.clone());
+        let applied = apply_offsets_in(unqualified, schema, false).ok()?;
+        let unqualified = applied.data;
         let zoned_column = schema
             .fields()
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
         if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
-            return Some(filter.clone());
+            return Some(if applied.transformed {
+                unqualified
+            } else {
+                filter.clone()
+            });
         }
         self.rewriter(schema, None)
             .rewrite(unqualified, Use::Key)
@@ -778,7 +791,7 @@ fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             // The zone can be in the function's text, or in the session it was made for. One
             // whose type is not known gets the closer look.
             Expr::ScalarFunction(function) => {
-                is_marker(function)
+                text_in_place(function).is_none() && is_marker(function)
                     || node
                         .get_type(schema)
                         .map_or(true, |data_type| holds_a_zone(&data_type))
@@ -805,14 +818,16 @@ impl OptimizerRule for RewriteZonedTimestamps {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if !mentions_a_zone(&plan)? {
-            return Ok(Transformed::no(plan));
-        }
-        plan.transform_down(|node| {
-            Ok(self
-                .0
-                .rewrite_node(&node)?
-                .unwrap_or_else(|| Transformed::no(node)))
+        apply_offsets(plan)?.transform_data(|plan| {
+            if !mentions_a_zone(&plan)? {
+                return Ok(Transformed::no(plan));
+            }
+            plan.transform_down(|node| {
+                Ok(self
+                    .0
+                    .rewrite_node(&node)?
+                    .unwrap_or_else(|| Transformed::no(node)))
+            })
         })
     }
 }
@@ -1585,6 +1600,7 @@ fn constant(expr: &Expr) -> std::result::Result<Option<ScalarValue>, Refused> {
         Expr::Literal(value, _) if value.is_null() => Err(Refused),
         Expr::Literal(value, _) => Ok(Some(value.clone())),
         Expr::Alias(alias) => constant(&alias.expr),
+        Expr::ScalarFunction(function) => text_in_place(function).map_or(Ok(None), constant),
         Expr::Cast(cast) => constant(&cast.expr)?
             .map(|value| value.cast_to(cast.field.data_type()).map_err(|_| Refused))
             .transpose(),
@@ -1666,6 +1682,24 @@ fn remote(sql_name: &'static str, returns: Returns, args: Vec<Expr>) -> Expr {
     ))
 }
 
+/// The constant `text`, for a column named `name` after the text it replaces.
+pub(super) fn in_place_of_text(name: String, text: ScalarValue) -> Expr {
+    let data_type = text.data_type();
+    remote(
+        PARENTHESES,
+        Returns::Text { data_type, name },
+        vec![Expr::Literal(text, None)],
+    )
+}
+
+/// The constant in a call that [`in_place_of_text`] made.
+fn text_in_place(function: &ScalarFunction) -> Option<&Expr> {
+    let remote = function.func.inner().downcast_ref::<RemoteFunction>()?;
+    matches!(remote.returns, Returns::Text { .. })
+        .then(|| function.args.first())
+        .flatten()
+}
+
 /// Whether this rule wrote `function`. It then only ever runs in the engine.
 pub(crate) fn is_marker(function: &ScalarFunction) -> bool {
     function.func.inner().is::<RemoteFunction>()
@@ -1688,6 +1722,11 @@ enum Returns {
         zone: Option<Arc<str>>,
         name: String,
     },
+    /// A constant with the column name of the text it replaces.
+    Text {
+        data_type: DataType,
+        name: String,
+    },
     Other(DataType),
 }
 
@@ -1698,7 +1737,7 @@ impl ScalarUDFImpl for RemoteFunction {
 
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         Ok(match &self.returns {
-            Returns::Timestamp { name, .. } => name.clone(),
+            Returns::Timestamp { name, .. } | Returns::Text { name, .. } => name.clone(),
             Returns::Other(_) => format!("{}({})", self.sql_name, args.len()),
         })
     }
@@ -1712,7 +1751,7 @@ impl ScalarUDFImpl for RemoteFunction {
             Returns::Timestamp { zone, .. } => {
                 DataType::Timestamp(TimeUnit::Nanosecond, zone.clone())
             }
-            Returns::Other(data_type) => data_type.clone(),
+            Returns::Text { data_type, .. } | Returns::Other(data_type) => data_type.clone(),
         })
     }
 
@@ -1725,7 +1764,7 @@ impl ScalarUDFImpl for RemoteFunction {
                 };
                 DataType::Timestamp(unit, zone.clone())
             }
-            Returns::Other(data_type) => data_type.clone(),
+            Returns::Text { data_type, .. } | Returns::Other(data_type) => data_type.clone(),
         };
         Ok(Arc::new(Field::new(
             self.sql_name,
@@ -1961,6 +2000,82 @@ mod tests {
         assert_eq!(sent(&zones, sql).await, None);
     }
 
+    /// `PostgreSQL` ignores the offset in text it reads as a `timestamp` or a `date`, which is
+    /// what `DataFusion` types these as.
+    #[tokio::test]
+    async fn a_constant_with_an_offset_is_sent_in_utc() {
+        let (seoul, utc) = ("2026-12-05T00:00:00+09:00", "2026-12-04 15:00:00");
+        for (condition, constants) in [
+            (format!("ts < TIMESTAMPTZ '{seoul}'"), vec![utc]),
+            (format!("nts < TIMESTAMP '{seoul}'"), vec![utc]),
+            (format!("nts < '{seoul}'"), vec![utc]),
+            (format!("'{seoul}' IS DISTINCT FROM nts"), vec![utc]),
+            (
+                format!("ts NOT BETWEEN TIMESTAMPTZ '2026-12-01T09:00:00+09:00' AND TIMESTAMPTZ '{seoul}'"),
+                vec!["2026-12-01 00:00:00", utc],
+            ),
+            (
+                format!("nts BETWEEN '2026-12-01T09:00:00+09:00' AND '{seoul}'"),
+                vec!["2026-12-01 00:00:00", utc],
+            ),
+            (
+                format!("nts IN ('2026-12-01', '{seoul}')"),
+                vec!["2026-12-01", utc],
+            ),
+            (
+                format!("CASE nts WHEN '{seoul}' THEN true END"),
+                vec![utc],
+            ),
+            (
+                format!("CASE WHEN id = 1 THEN nts ELSE '{seoul}' END IS NULL"),
+                vec![utc],
+            ),
+            (format!("nullif(nts, '{seoul}') IS NULL"), vec![utc]),
+            (
+                format!("CAST(nts AS DATE) = '{seoul}' OR CAST(ts AS DATE) = DATE '{seoul}'"),
+                vec!["2026-12-04", "2026-12-04"],
+            ),
+            (
+                format!("ts < TIMESTAMPTZ '{seoul}' - INTERVAL '1 day'"),
+                vec![utc],
+            ),
+            (
+                format!("id IN (SELECT id FROM t WHERE nts < '{seoul}')"),
+                vec![utc],
+            ),
+            // `PostgreSQL` reads these as `DataFusion` does: as a `timestamptz`, as text, and
+            // without an offset.
+            (format!("ts < '{seoul}'"), vec![seoul]),
+            (format!("CAST(id AS VARCHAR) = '{seoul}'"), vec![seoul]),
+            ("nts < '2026-12-05T00:00:00'".into(), vec!["2026-12-05T00:00:00"]),
+        ] {
+            let in_text = |sql: &str| -> Vec<String> {
+                sql.split('\'')
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|text| text.starts_with("2026"))
+                    .map(str::to_string)
+                    .collect()
+            };
+            for sql in [
+                format!("SELECT id FROM t WHERE {condition}"),
+                format!("SELECT {condition} FROM t"),
+                format!("SELECT count(CASE WHEN {condition} THEN 1 END) AS n FROM t"),
+                format!("SELECT count(*) FILTER (WHERE {condition}) FROM t GROUP BY id"),
+                format!("SELECT a.id FROM t a JOIN (SELECT * FROM t WHERE {condition}) b ON a.id = b.id"),
+            ] {
+                // An engine that gets no zoned timestamp reads text the same way.
+                for zones in [ZonedTimestamps::postgres(), ZonedTimestamps::default()] {
+                    let before = plan(&sql).await;
+                    let changes = constants != [seoul] && constants != ["2026-12-05T00:00:00"];
+                    assert_eq!(zones.supports_plan(&before), !changes, "{sql}");
+                    let sent = sent(&zones, &sql).await.expect(&sql);
+                    assert_eq!(in_text(&sent), constants, "{sql}\n{sent}");
+                }
+            }
+        }
+    }
+
     /// Only a value that differs from copy to copy keeps the plan local, not every aggregate,
     /// window function or `random()` below it.
     #[tokio::test]
@@ -2127,10 +2242,10 @@ mod tests {
         ] {
             let zone: Tz = name.parse().expect("zone");
             let found = offset_changes(zone);
-            let quarter_hours = (-4_102_444_800_i64..4_133_894_400).step_by(4 * 3_600);
+            let every_four_hours = (-4_102_444_800_i64..4_133_894_400).step_by(4 * 3_600);
             let mut expected = 0;
             let mut last = offset_at(zone, -4_102_444_800);
-            for at in quarter_hours {
+            for at in every_four_hours {
                 let offset = offset_at(zone, at);
                 expected += usize::from(offset != last);
                 last = offset;
@@ -2313,6 +2428,10 @@ mod tests {
                                     zone: zone.clone(),
                                     name: name.clone(),
                                 },
+                                Returns::Text { data_type, name } => Returns::Text {
+                                    data_type: data_type.clone(),
+                                    name: name.clone(),
+                                },
                                 Returns::Other(data_type) => Returns::Other(data_type.clone()),
                             },
                             signature: remote.signature.clone(),
@@ -2423,7 +2542,7 @@ mod tests {
                 ),
                 format!("SELECT id FROM t WHERE {z} >= '1950-06-01' AND {z} < TIMESTAMP '2030-12-15 00:00:00'"),
                 format!("SELECT id FROM t WHERE {z} BETWEEN '1915-06-15' AND '1999-12-15'"),
-                format!("SELECT id FROM t WHERE {z} IN (TIMESTAMP '1970-01-01 12:00:00', ts2)"),
+                format!("SELECT id FROM t WHERE {z} IN ('1970-01-01 12:00:00', '1999-12-31')"),
                 format!("SELECT CASE WHEN id % 2 = 0 THEN {z} ELSE ts2 AT TIME ZONE '{zone}' END AS c FROM t"),
             ];
             for unit in LOCAL_UNITS {
@@ -2435,26 +2554,29 @@ mod tests {
                 queries.push(format!("SELECT id FROM t WHERE {d} > '1967-07-01'"));
             }
             for query in queries {
-                let plan = ctx.sql(&query).await.expect(&query);
-                let plan = ctx.state().optimize(plan.logical_plan()).expect(&query);
-                let zones = ZonedTimestamps::postgres();
-                let rewritten = rewrite(&zones, plan.clone());
-                assert!(zones.supports_plan(&rewritten), "{query}");
-                let (rewritten, models) = modelled(rewritten);
-                // A bound is a constant in UTC. All else needs a function of the engine.
-                let in_engine = !query.contains("WHERE ts AT TIME ZONE");
-                assert_eq!(models > 0, in_engine, "{query}");
-                let expected = answer(&ctx, &plan).await;
+                let written = ctx.sql(&query).await.expect(&query).logical_plan().clone();
+                let optimized = ctx.state().optimize(&written).expect(&query);
+                let expected = answer(&ctx, &optimized).await;
                 assert!(expected.len() > 1, "{query}");
-                let actual = answer(&ctx, &rewritten).await;
-                assert_eq!(expected.len(), actual.len(), "{query}");
-                for (expected, actual) in expected.iter().zip(&actual) {
-                    assert_eq!(expected, actual, "{query}");
+                // A whole query is sent as it was written, and a part of one can be optimized.
+                for plan in [written, optimized] {
+                    let zones = ZonedTimestamps::postgres();
+                    let rewritten = rewrite(&zones, plan);
+                    assert!(zones.supports_plan(&rewritten), "{query}");
+                    let (rewritten, models) = modelled(rewritten);
+                    // A bound is a constant in UTC. All else needs a function of the engine.
+                    let in_engine = !query.contains("WHERE ts AT TIME ZONE");
+                    assert_eq!(models > 0, in_engine, "{query}");
+                    let actual = answer(&ctx, &rewritten).await;
+                    assert_eq!(expected.len(), actual.len(), "{query}");
+                    for (expected, actual) in expected.iter().zip(&actual) {
+                        assert_eq!(expected, actual, "{query}");
+                    }
+                    compared += 1;
                 }
-                compared += 1;
             }
         }
-        assert_eq!(compared, 13 * 25);
+        assert_eq!(compared, 13 * 25 * 2);
         assert!(rows > 15_000, "{rows}");
     }
 }

@@ -244,8 +244,9 @@ fn same_answer(
 }
 
 /// Fills `zoned` with instants around offset changes of [`ZONES`], plus
-/// a few at random, `NULL`, and the same instants without a zone.
-async fn create_rows(pool: &PostgresConnectionPool, seed: u64) -> usize {
+/// a few at random, `NULL`, and the same instants without a zone. New sessions get
+/// `session_zone`, unless they ask for another one, as the pool's do.
+async fn create_rows(pool: &PostgresConnectionPool, seed: u64, session_zone: &str) -> usize {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut instants: Vec<Option<i64>> = vec![None, None];
     for name in ZONES {
@@ -276,10 +277,11 @@ async fn create_rows(pool: &PostgresConnectionPool, seed: u64) -> usize {
     let count = instants.len();
     let conn = pool.connect_direct().await.expect("connect");
     conn.conn
-        .batch_execute(
-            "DROP TABLE IF EXISTS zoned;
+        .batch_execute(&format!(
+            "ALTER ROLE CURRENT_USER SET timezone = '{session_zone}';
+             DROP TABLE IF EXISTS zoned;
              CREATE TABLE zoned (id bigint PRIMARY KEY, ts timestamptz, nts timestamp, ts2 timestamptz);",
-        )
+        ))
         .await
         .expect("create");
     let ids: Vec<i64> = (0..).take(count).collect();
@@ -320,6 +322,11 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         .expect("a year");
     let local = format!("{year}-{month:02}-01");
     let instant = format!("{local}T04:00:00Z");
+    let offsets = ["+09:00", "-05:30", "+14:00", "-11:00"];
+    let offset = format!(
+        "{local}T04:00:00{}",
+        offsets[rng.random_range(0..offsets.len())]
+    );
     [
         // projection, with and without a name of its own
         format!("SELECT id, {d} AS d FROM t"),
@@ -413,6 +420,20 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         format!("SELECT id FROM t WHERE ts < TIMESTAMPTZ '{instant}' AT TIME ZONE '{zone}'"),
         format!("SELECT id, TIMESTAMP '{local} 12:00:00' AT TIME ZONE '{zone}' AS c FROM t WHERE id < 5"),
         format!("SELECT id FROM t WHERE nts < TIMESTAMP '{local} 00:00:00' AT TIME ZONE '{zone}'"),
+        // a constant with an offset, which `PostgreSQL` ignores in a `timestamp` and a `date`
+        format!("SELECT * FROM t WHERE ts >= TIMESTAMPTZ '{offset}'"),
+        format!("SELECT count(*) AS n, min(id) FROM t WHERE ts < TIMESTAMPTZ '{offset}' - INTERVAL '1 day'"),
+        format!("SELECT id FROM t WHERE ts BETWEEN TIMESTAMPTZ '{offset}' AND TIMESTAMPTZ '2098-01-01T00:00:00-03:30'"),
+        format!("SELECT id FROM t WHERE ts IN (TIMESTAMPTZ '{offset}', ts2)"),
+        format!("SELECT id FROM t WHERE ts < '{offset}' AND nts < '2098-01-01T00:00:00-03:30'"),
+        format!("SELECT id FROM t WHERE nts NOT BETWEEN '{offset}' AND '2098-01-01T00:00:00-03:30'"),
+        format!("SELECT id FROM t WHERE nts > TIMESTAMP '{offset}' OR nts IN ('{offset}')"),
+        format!("SELECT id FROM t WHERE CAST(nts AS DATE) < '{offset}' OR CAST(ts AS DATE) = DATE '{offset}'"),
+        format!("SELECT id FROM t WHERE {z} >= '{offset}'"),
+        format!("SELECT id FROM t WHERE {d} < TIMESTAMPTZ '{offset}'"),
+        format!("SELECT {d} AS d, sum(CASE WHEN ts < TIMESTAMPTZ '{offset}' THEN id END) AS s FROM t GROUP BY 1"),
+        format!("SELECT id, TIMESTAMPTZ '{offset}' AS c, nullif(nts, '{offset}') AS n FROM t"),
+        format!("SELECT id % 50 AS k, max(ts) AS m FROM t GROUP BY 1 HAVING max(ts) > TIMESTAMPTZ '{offset}'"),
         // not on the list
         format!("SELECT id, nts AT TIME ZONE '{zone}' AS s FROM t"),
         format!("SELECT id, TRY_CAST({z} AS VARCHAR) AS s FROM t"),
@@ -476,8 +497,9 @@ async fn zoned_timestamps_match_datafusion() {
     let mut examples = BTreeMap::new();
     for (run, seed) in seeds.iter().enumerate() {
         let writer = pool(port).await;
-        let count = create_rows(&writer, *seed).await;
-        println!("seed {seed}, {count} rows");
+        let session_zone = ["Asia/Seoul", "UTC"][run % 2];
+        let count = create_rows(&writer, *seed, session_zone).await;
+        println!("seed {seed}, {count} rows, sessions in {session_zone}");
         let tables = Tables::new(pool(port).await, "zoned").await;
         let mut rng = StdRng::seed_from_u64(*seed);
         for (zone_at, zone) in ZONES.into_iter().enumerate() {

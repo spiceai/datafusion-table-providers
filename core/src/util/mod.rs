@@ -19,6 +19,7 @@ pub mod secrets;
 pub mod supported_functions;
 pub mod table_arg_replace;
 pub mod test;
+mod timestamp_text;
 pub mod zoned_timestamps;
 
 #[derive(Debug, Snafu)]
