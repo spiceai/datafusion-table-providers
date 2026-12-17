@@ -2125,6 +2125,7 @@ mod tests {
             format!("extract(epoch FROM {seoul})"),
             format!("extract(second FROM {seoul})"),
             format!("CAST({seoul} AS VARCHAR)"),
+            format!("TRY_CAST({seoul} AS VARCHAR)"),
             format!("nullif({seoul}, ts)"),
             format!("{seoul} + INTERVAL '1 day'"),
             format!("{seoul} - ts"),

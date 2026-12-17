@@ -157,7 +157,8 @@ impl<T, P> SqlTable<T, P> {
             constraints: None,
             function_support: None,
             // `PostgreSQL` has no timestamp with a zone of its own, so nothing that names one
-            // is sent unless the caller says how.
+            // is sent unless the caller says how. This takes sessions in UTC, which
+            // `PostgresConnectionPool` sets: they compare a `timestamp` with a `timestamptz`.
             zoned_timestamps: matches!(engine, Some(Engine::Postgres))
                 .then(ZonedTimestamps::default),
             engine,
@@ -1539,7 +1540,11 @@ mod tests {
             let in_seoul = cast(col("users.ts"), timestamp(Some("Asia/Seoul")));
             let zoned = in_seoul.gt_eq(lit("2026-12-05"));
             let with_offset = col("users.nts").lt(lit("2026-12-05T00:00:00+09:00"));
+            // `PostgreSQL` would round it.
+            let finer = col("users.nts").lt(lit("2026-12-05T00:00:00.0000005+09:00"));
             for (table, filter, expected) in [
+                (&postgres, &finer, None),
+                (&strict, &finer, None),
                 (
                     &postgres,
                     &zoned,

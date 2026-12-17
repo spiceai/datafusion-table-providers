@@ -217,6 +217,9 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
         return None;
     };
     let text = value.try_as_str()??;
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
     let is_plain = |c: char| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'T' | 't');
     // After the year and the month, where a `-` is no offset.
     if text.chars().skip(8).all(is_plain) {
