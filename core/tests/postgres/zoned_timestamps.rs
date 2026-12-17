@@ -1,0 +1,506 @@
+//! Timestamps in a named zone, answered by `PostgreSQL` and by `DataFusion` on the same rows.
+//!
+//! Every query runs three ways: federated, with whole plans sent; through a plain scan, with
+//! only filters sent; and on a copy of the rows in memory. All must give the same schema and
+//! the same rows. `DataFusion`'s own answer on the copy is the oracle: it never sees the rule,
+//! the SQL or the server.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use arrow::{
+    array::RecordBatch,
+    util::display::{ArrayFormatter, FormatOptions},
+};
+use chrono::TimeZone;
+use datafusion::{
+    datasource::MemTable, execution::context::SessionContext, physical_plan::displayable,
+};
+use datafusion_table_providers::{
+    postgres::PostgresTableFactory, sql::db_connection_pool::postgrespool::PostgresConnectionPool,
+    util::secrets::to_secret_map,
+};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use super::common;
+
+/// Zones chosen for what their offsets do at a local midnight.
+const ZONES: [&str; 19] = [
+    "Asia/Seoul",        // skips midnights until 1961, never repeats one
+    "America/New_York",  // changes at 02:00
+    "America/Havana",    // repeats a midnight every autumn
+    "Asia/Beirut",       // skips midnights
+    "America/Sao_Paulo", // skipped midnights until 2018
+    "Asia/Tokyo",        // repeats midnights 1948-1951
+    "Europe/Berlin",
+    "Europe/Paris",    // repeats a midnight in 1976
+    "Atlantic/Azores", // repeats a midnight every autumn
+    "Asia/Kolkata",
+    "Asia/Kathmandu",      // +05:45
+    "Australia/Lord_Howe", // half-hour daylight saving
+    "Pacific/Apia",        // skips 2011-12-30
+    "America/Phoenix",     // repeats the midnight that starts 1944, then goes back
+    "Africa/Casablanca",   // predicted to 2087
+    "Africa/Monrovia",     // an offset with seconds until 1972
+    "America/Sitka",       // skips a day's worth of offset in 1867
+    "CET",                 // an abbreviation to PostgreSQL
+    "-03:30",
+];
+
+async fn pool(port: usize) -> PostgresConnectionPool {
+    PostgresConnectionPool::new(to_secret_map(common::get_pg_params(port)))
+        .await
+        .expect("pool")
+}
+
+/// The table `t`, from the server and as a copy of its rows in memory.
+struct Tables {
+    /// Sends whole plans.
+    federated: SessionContext,
+    /// Has no federation rule, so it sends filters only.
+    scanned: SessionContext,
+    local: SessionContext,
+}
+
+/// The rows of `batches` as text, sorted unless the query orders them.
+fn rows(batches: &[RecordBatch], ordered: bool) -> Vec<String> {
+    let options = FormatOptions::default().with_null("NULL");
+    let mut rows = vec![];
+    for batch in batches {
+        let columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column, &options).expect("formatter"))
+            .collect();
+        for row in 0..batch.num_rows() {
+            rows.push(
+                columns
+                    .iter()
+                    .map(|column| column.value(row).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+        }
+    }
+    if !ordered {
+        rows.sort();
+    }
+    rows
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
+enum Outcome {
+    /// The whole query went to `PostgreSQL`.
+    Pushed,
+    /// Some of it ran in `DataFusion`.
+    Split,
+    /// `DataFusion` rejects the query on the in-memory copy.
+    Invalid,
+}
+
+impl Tables {
+    async fn new(pool: PostgresConnectionPool, table: &str) -> Self {
+        let federated =
+            SessionContext::new_with_state(datafusion_federation::default_session_state());
+        let provider = PostgresTableFactory::new(Arc::new(pool))
+            .table_provider(table.into())
+            .await
+            .expect("table provider");
+        federated
+            .register_table("t", Arc::clone(&provider))
+            .expect("register");
+        let scanned = SessionContext::new();
+        scanned.register_table("t", provider).expect("register");
+        let batches = federated
+            .sql("SELECT * FROM t")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("rows");
+        let copy = MemTable::try_new(batches[0].schema(), vec![batches]).expect("memtable");
+        let local = SessionContext::new();
+        local.register_table("t", Arc::new(copy)).expect("register");
+        Self {
+            federated,
+            scanned,
+            local,
+        }
+    }
+
+    async fn run(ctx: &SessionContext, query: &str) -> Result<(Vec<RecordBatch>, String), String> {
+        let plan = ctx
+            .sql(query)
+            .await
+            .map_err(|e| e.to_string())?
+            .create_physical_plan()
+            .await
+            .map_err(|e| e.to_string())?;
+        let shown = displayable(plan.as_ref()).indent(false).to_string();
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((batches, shown))
+    }
+
+    /// Runs `query` all three ways and compares the answers.
+    async fn check(&self, query: &str) -> Result<Checked, String> {
+        let local = Self::run(&self.local, query).await;
+        let federated = Self::run(&self.federated, query).await;
+        let scanned = Self::run(&self.scanned, query).await;
+        let local = match local {
+            Ok((local, _)) => local,
+            Err(_) if federated.is_err() && scanned.is_err() => {
+                return Ok(Checked {
+                    outcome: Outcome::Invalid,
+                    filtered: false,
+                    plan: String::new(),
+                })
+            }
+            Err(e) => return Err(format!("{query}\n  answered, but DataFusion fails: {e}")),
+        };
+        let (federated, plan) =
+            federated.map_err(|e| format!("{query}\n  federated fails: {e}"))?;
+        let (scanned, scan) = scanned.map_err(|e| format!("{query}\n  scanned fails: {e}"))?;
+        same_answer(query, &local, &federated, &plan)?;
+        same_answer(query, &local, &scanned, &scan)?;
+        let nodes = plan
+            .lines()
+            .filter(|line| {
+                !line.contains("CooperativeExec") && !line.contains("SchemaCastScanExec")
+            })
+            .count();
+        Ok(Checked {
+            outcome: if nodes == 1 {
+                Outcome::Pushed
+            } else {
+                Outcome::Split
+            },
+            filtered: scan.contains(" WHERE "),
+            plan: format!("{plan}{scan}"),
+        })
+    }
+}
+
+struct Checked {
+    outcome: Outcome,
+    /// Whether the plain scan sent a filter.
+    filtered: bool,
+    plan: String,
+}
+
+/// Compares the rows and the column names and types of two answers to `query`.
+fn same_answer(
+    query: &str,
+    expected: &[RecordBatch],
+    actual: &[RecordBatch],
+    plan: &str,
+) -> Result<(), String> {
+    // An `ORDER BY` inside `OVER (...)` does not order the result.
+    let ordered = query
+        .rsplit(')')
+        .next()
+        .is_some_and(|tail| tail.contains("ORDER BY"))
+        || query.contains(" ORDER BY 1")
+        || query.contains(" ORDER BY n DESC")
+        || query.contains("t ORDER BY");
+    let types = |batches: &[RecordBatch]| -> Option<Vec<String>> {
+        Some(
+            batches
+                .first()?
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    format!(
+                        "{}: {} {}",
+                        field.name(),
+                        field.data_type(),
+                        field.is_nullable()
+                    )
+                })
+                .collect(),
+        )
+    };
+    if let (Some(expected), Some(actual)) = (types(expected), types(actual)) {
+        if expected != actual {
+            return Err(format!("{query}\n  {expected:?} became {actual:?}\n{plan}"));
+        }
+    }
+    let (expected, actual) = (rows(expected, ordered), rows(actual, ordered));
+    let longest = expected.len().max(actual.len());
+    for row in 0..longest {
+        let (e, a) = (expected.get(row), actual.get(row));
+        if e != a {
+            return Err(format!(
+                "{query}\n  {} rows expected, {} seen; row {row}: expected {e:?}, seen {a:?}\n{plan}",
+                expected.len(),
+                actual.len(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fills `zoned` with instants around offset changes of [`ZONES`], plus
+/// a few at random, `NULL`, and the same instants without a zone.
+async fn create_rows(pool: &PostgresConnectionPool, seed: u64) -> usize {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut instants: Vec<Option<i64>> = vec![None, None];
+    for name in ZONES {
+        let zone: arrow::array::timezone::Tz = name.parse().expect("zone");
+        let changes = datafusion_table_providers::util::zoned_timestamps::offset_changes(zone);
+        for pick in 0..if changes.is_empty() { 0 } else { 12 } {
+            // Every change of a zone with few, else some at random.
+            let change = if changes.len() <= 12 {
+                changes[pick % changes.len()]
+            } else {
+                changes[rng.random_range(0..changes.len())]
+            };
+            for minutes in [
+                -1500, -1440, -90, -60, -30, -1, 0, 30, 59, 60, 90, 180, 1440, 1500,
+            ] {
+                // Microseconds, so that a row can sit just before a boundary.
+                instants.push(Some((change.at + minutes * 60) * 1_000_000));
+            }
+            instants.push(Some(change.at * 1_000_000 - 1));
+        }
+    }
+    for _ in 0..200 {
+        // 1900 to 2099
+        instants.push(Some(
+            rng.random_range(-2_208_988_800..4_102_444_800) * 1_000_000,
+        ));
+    }
+    let count = instants.len();
+    let conn = pool.connect_direct().await.expect("connect");
+    conn.conn
+        .batch_execute(
+            "DROP TABLE IF EXISTS zoned;
+             CREATE TABLE zoned (id bigint PRIMARY KEY, ts timestamptz, nts timestamp, ts2 timestamptz);",
+        )
+        .await
+        .expect("create");
+    let ids: Vec<i64> = (0..).take(count).collect();
+    conn.conn
+        .execute(
+            "INSERT INTO zoned
+             SELECT id, t,
+                    -- The reader cannot convert a `timestamp` from before 1970.
+                    CASE WHEN t >= 'epoch' THEN t AT TIME ZONE 'UTC' END,
+                    t + make_interval(hours => (id % 7)::int - 3)
+             FROM (SELECT id, timestamptz 'epoch' + us * interval '1 microsecond' AS t
+                   FROM unnest($1::int8[], $2::int8[]) AS i(id, us)) AS s",
+            &[&ids, &instants],
+        )
+        .await
+        .expect("insert");
+    count
+}
+
+/// Every shape the rule allows and the ones closest to them, for one zone and unit.
+fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
+    // Another instant each time it is evaluated, half of them in the other half of the year.
+    let any = "ts + CASE WHEN random() < 0.5 THEN INTERVAL '0 days' ELSE INTERVAL '10000 days' END";
+    let z = format!("ts AT TIME ZONE '{zone}'");
+    let z2 = format!("ts2 AT TIME ZONE '{zone}'");
+    let d = format!("date_trunc('{unit}', {z})");
+    let year = rng.random_range(1900..2099);
+    let month = rng.random_range(1..=12);
+    // `DataFusion` turns a test on the year into a range, and drops every row if the midnight
+    // that starts it does not exist in the zone, as in Kolkata in 1906. It is then wrong.
+    let offsets: arrow::array::timezone::Tz = zone.parse().expect("zone");
+    let begins = |year: i32| {
+        offsets
+            .with_ymd_and_hms(year, 1, 1, 0, 0, 0)
+            .single()
+            .is_some()
+    };
+    let whole_year = (year..)
+        .find(|year| begins(*year) && begins(year + 1))
+        .expect("a year");
+    let local = format!("{year}-{month:02}-01");
+    let instant = format!("{local}T04:00:00Z");
+    [
+        // projection, with and without a name of its own
+        format!("SELECT id, {d} AS d FROM t"),
+        format!("SELECT id, {d} FROM t"),
+        format!("SELECT id, {z} AS local FROM t"),
+        format!("SELECT id, {z} FROM t"),
+        // filter
+        format!("SELECT id FROM t WHERE {z} >= '{local}'"),
+        format!("SELECT id FROM t WHERE {d} >= '{local}'"),
+        format!("SELECT id FROM t WHERE {z} < TIMESTAMPTZ '{instant}'"),
+        format!("SELECT id FROM t WHERE {z} <> TIMESTAMP '{local} 00:00:00'"),
+        format!("SELECT id FROM t WHERE {z} BETWEEN '{local}' AND '{}-01-01'", year + 1),
+        format!("SELECT id FROM t WHERE {d} IN ('{local}', '{}-03-01')", year + 2),
+        format!("SELECT id FROM t WHERE {z} IS NULL"),
+        format!("SELECT id FROM t WHERE {d} IS NOT NULL AND id > 10"),
+        format!("SELECT id FROM t WHERE {d} = {}", d.replace("ts ", "ts2 ")),
+        format!("SELECT id FROM t WHERE {z} IS DISTINCT FROM {z2}"),
+        format!("SELECT id FROM t WHERE NOT ({z} > '{local}' OR id % 3 = 0)"),
+        // group
+        format!("SELECT {d} AS d, count(*), sum(id), min(ts), max(ts) FROM t GROUP BY 1"),
+        format!("SELECT {d} AS d, count(*) AS n FROM t GROUP BY 1 ORDER BY 1"),
+        format!("SELECT {d} AS d, count(*) AS n FROM t GROUP BY 1 ORDER BY n DESC, d LIMIT 5"),
+        format!("SELECT count(*) AS n, sum(id) FROM t GROUP BY {d} HAVING count(*) > 1"),
+        format!("SELECT {d} AS d, count(*) FROM t GROUP BY 1 HAVING {d} >= '{local}'"),
+        format!("SELECT {z} AS z, count(*) FROM t GROUP BY 1"),
+        // aggregate argument
+        format!("SELECT min({z}), max({z}), count({z}) FROM t"),
+        format!("SELECT count(DISTINCT {d}) FROM t"),
+        format!("SELECT id % 3 AS k, max({d}) AS m FROM t GROUP BY 1"),
+        format!("SELECT count(*) FILTER (WHERE {z} >= '{local}') FROM t"),
+        // order and limit
+        format!("SELECT id FROM t ORDER BY {z} DESC NULLS LAST, id LIMIT 7"),
+        format!("SELECT id, {z} AS z FROM t ORDER BY z, id LIMIT 7 OFFSET 3"),
+        // distinct and set operations
+        format!("SELECT DISTINCT {d} FROM t"),
+        format!("SELECT {d} AS d FROM t UNION ALL SELECT {} FROM t", d.replace("ts ", "ts2 ")),
+        format!("SELECT {d} AS d FROM t UNION SELECT {z2} FROM t"),
+        format!("SELECT {d} AS d FROM t UNION ALL SELECT ts FROM t"),
+        // join key
+        format!("SELECT count(*), sum(a.id) FROM t a JOIN t b ON a.ts AT TIME ZONE '{zone}' = b.ts2 AT TIME ZONE '{zone}'"),
+        format!("SELECT count(*), sum(a.id) FROM t a JOIN t b ON a.ts AT TIME ZONE '{zone}' = b.ts2 AND a.id < b.id"),
+        // calendar fields and dates
+        format!("SELECT id, extract(hour FROM {z}), extract(dow FROM {z}), extract(week FROM {z}), extract(isoyear FROM {z}), extract(isodow FROM {z}) FROM t"),
+        format!("SELECT extract(year FROM {z}) AS y, extract(quarter FROM {z}) AS q, extract(doy FROM {z}) AS doy, count(*) FROM t GROUP BY 1, 2, 3"),
+        format!("SELECT id FROM t WHERE extract(hour FROM {z}) BETWEEN 9 AND 16"),
+        format!("SELECT id FROM t WHERE extract(year FROM {z}) = {whole_year}"),
+        format!("SELECT CAST({z} AS DATE) AS d, count(*) FROM t GROUP BY 1"),
+        format!("SELECT id FROM t WHERE CAST({z} AS DATE) = DATE '{local}'"),
+        // nested
+        format!("SELECT date_trunc('month', {d}) AS m, count(*) FROM t GROUP BY 1"),
+        format!("SELECT extract(dow FROM {d}) AS m, count(*) FROM t GROUP BY 1"),
+        format!("SELECT d, n FROM (SELECT {d} AS d, count(*) AS n FROM t GROUP BY 1) s WHERE d >= '{local}' ORDER BY d"),
+        format!("WITH s AS (SELECT id, {z} AS z FROM t) SELECT date_trunc('{unit}', z) AS d, count(*) FROM s WHERE z < '{local}' GROUP BY 1"),
+        format!("SELECT id, row_number() OVER (PARTITION BY {d} ORDER BY id) AS n FROM t"),
+        format!("SELECT id, rank() OVER (ORDER BY {z}) AS n FROM t"),
+        format!("SELECT id FROM t WHERE ts IN (SELECT {z} FROM t WHERE id < 50)"),
+        format!("SELECT id, CASE WHEN id % 2 = 0 THEN {z} ELSE {z2} END AS s FROM t"),
+        format!("SELECT CASE WHEN id % 5 = 0 THEN {d} END AS s, count(*) FROM t GROUP BY 1"),
+        format!("SELECT id FROM t WHERE CASE WHEN id % 2 = 0 THEN {z} ELSE ts2 END < TIMESTAMP '{local} 00:00:00'"),
+        format!("SELECT id FROM t WHERE CASE WHEN id % 2 = 0 THEN ts ELSE {z} END < TIMESTAMP '{local} 00:00:00'"),
+        format!("SELECT id FROM t WHERE {z} BETWEEN TIMESTAMP '{local} 00:00:00' AND TIMESTAMPTZ '2098-01-01T00:00:00Z'"),
+        format!("SELECT id FROM t WHERE {z} IN (TIMESTAMP '{local} 00:00:00', ts2)"),
+        format!("SELECT id FROM t WHERE ts2 IN (TIMESTAMP '{local} 00:00:00', {z})"),
+        format!("SELECT id FROM t WHERE ts2 BETWEEN TIMESTAMP '{local} 00:00:00' AND {z}"),
+        format!("SELECT id FROM t WHERE ts2 BETWEEN {z} AND '2098-01-01'"),
+        format!("SELECT count(*) FROM (SELECT {z} AS x FROM t INTERSECT SELECT ts2 AS y FROM t) q"),
+        format!("SELECT count(*) FROM (SELECT {d} AS x FROM t EXCEPT SELECT ts AS x FROM t) q"),
+        format!("SELECT count(*), sum(a.id), count(b.id) FROM t a LEFT JOIN t b ON a.ts AT TIME ZONE '{zone}' = date_trunc('{unit}', b.ts AT TIME ZONE '{zone}')"),
+        format!("SELECT sum(CASE WHEN {d} = '{local}' THEN id END) AS a, count(CASE WHEN {z} >= '{local}' THEN 1 END) FROM t"),
+        format!("SELECT {z} >= '{local}' AS later, count(*) FROM t GROUP BY 1"),
+        // a local time out of values in two zones
+        format!("SELECT id, date_trunc('{unit}', CASE WHEN id % 2 = 0 THEN {z} ELSE ts2 AT TIME ZONE 'America/New_York' END) AS d FROM t"),
+        format!("SELECT id, extract(hour FROM CASE WHEN id % 2 = 0 THEN ts2 ELSE {z} END) AS h FROM t"),
+        format!("SELECT id, CASE WHEN id % 2 = 0 THEN {z} ELSE ts2 AT TIME ZONE 'America/New_York' END AS c FROM t"),
+        // finer units, which no longer depend on the one under test
+        format!("SELECT id, date_trunc('hour', {z}) AS h FROM t"),
+        format!("SELECT date_trunc('hour', {z}) AS h, count(*) FROM t GROUP BY 1 ORDER BY 1 DESC"),
+        format!("SELECT id, date_trunc('minute', {z}) AS m, date_trunc('second', {z}) AS s FROM t"),
+        format!("SELECT id FROM t WHERE date_trunc('hour', {z}) < '{local}'"),
+        // back to UTC
+        format!("SELECT id, {z} AT TIME ZONE 'UTC' AS u FROM t"),
+        format!("SELECT id FROM t WHERE {d} AT TIME ZONE 'UTC' >= TIMESTAMPTZ '{instant}'"),
+        format!("SELECT id FROM t WHERE {z} > now() - INTERVAL '2 days'"),
+        // compared by their UTC clock time, which stays local
+        format!("SELECT id FROM t WHERE {d} = DATE '{local}'"),
+        format!("SELECT id FROM t WHERE CAST({z} AS TIMESTAMP) >= TIMESTAMP '{local} 00:00:00'"),
+        // a constant in the zone
+        format!("SELECT id FROM t WHERE ts >= TIMESTAMP '{local} 00:00:00' AT TIME ZONE '{zone}'"),
+        format!("SELECT id FROM t WHERE {d} < TIMESTAMP '{local} 00:00:00' AT TIME ZONE '{zone}'"),
+        format!("SELECT id FROM t WHERE ts BETWEEN TIMESTAMP '{local} 00:00:00' AT TIME ZONE '{zone}' AND TIMESTAMP '2098-06-01 00:00:00' AT TIME ZONE '{zone}'"),
+        format!("SELECT id FROM t WHERE ts < TIMESTAMPTZ '{instant}' AT TIME ZONE '{zone}'"),
+        format!("SELECT id, TIMESTAMP '{local} 12:00:00' AT TIME ZONE '{zone}' AS c FROM t WHERE id < 5"),
+        format!("SELECT id FROM t WHERE nts < TIMESTAMP '{local} 00:00:00' AT TIME ZONE '{zone}'"),
+        // not on the list
+        format!("SELECT id, nts AT TIME ZONE '{zone}' AS s FROM t"),
+        format!("SELECT id, TRY_CAST({z} AS VARCHAR) AS s FROM t"),
+        format!("SELECT id, CASE {z} WHEN {z2} THEN 1 ELSE 0 END AS s FROM t"),
+        format!("SELECT id, extract(epoch FROM {z}) AS e FROM t"),
+        format!("SELECT id, {z} + INTERVAL '1 day' AS n FROM t"),
+        format!("SELECT id, CAST({z} AS VARCHAR) AS s FROM t"),
+        format!("SELECT id, coalesce({z}, {z2}) AS s FROM t"),
+        format!("SELECT id FROM t WHERE nts AT TIME ZONE '{zone}' >= TIMESTAMPTZ '{instant}'"),
+        format!("SELECT id FROM t WHERE {z} >= nts"),
+        format!("SELECT id FROM t WHERE ts AT TIME ZONE '{zone}' >= ts2 AT TIME ZONE 'America/New_York'"),
+        // no row, whatever the instants: New York never skips or repeats a midnight
+        format!("SELECT id FROM t WHERE extract(hour FROM date_trunc('{unit}', ({any}) AT TIME ZONE 'America/New_York')) <> 0"),
+        format!("SELECT count(*) AS n FROM (SELECT date_trunc('{unit}', x AT TIME ZONE 'America/New_York') AS d FROM (SELECT {any} AS x FROM t) s) r WHERE extract(hour FROM d) <> 0"),
+    ]
+    .into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zoned_timestamps_match_datafusion() {
+    let port = crate::get_random_port();
+    let existing = std::env::var("ZONED_TIMESTAMPS_PG_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    let (port, container) = match existing {
+        Some(port) => (port, None),
+        None => (
+            port,
+            Some(
+                common::start_postgres_docker_container("library/postgres:18", port, None)
+                    .await
+                    .expect("container"),
+            ),
+        ),
+    };
+    let seed = std::env::var("ZONED_TIMESTAMPS_SEED").map_or(17_422, |s| s.parse().expect("seed"));
+    let writer = pool(port).await;
+    let count = create_rows(&writer, seed).await;
+    println!("seed {seed}, {count} rows");
+    let tables = Tables::new(pool(port).await, "zoned").await;
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut outcomes: BTreeMap<Outcome, usize> = BTreeMap::new();
+    let mut by_shape: BTreeMap<usize, BTreeMap<Outcome, usize>> = BTreeMap::new();
+    let mut filters = 0;
+    let mut failures = vec![];
+    let mut examples = BTreeMap::new();
+    for zone in ZONES {
+        for unit in ["day", "week", "month", "quarter", "year"] {
+            for (shape, query) in shapes(zone, unit, &mut rng).into_iter().enumerate() {
+                match tables.check(&query).await {
+                    Ok(Checked {
+                        outcome,
+                        filtered,
+                        plan,
+                    }) => {
+                        filters += usize::from(filtered);
+                        *outcomes.entry(outcome).or_default() += 1;
+                        *by_shape
+                            .entry(shape)
+                            .or_default()
+                            .entry(outcome)
+                            .or_default() += 1;
+                        if zone == "Asia/Seoul" && unit == "day" {
+                            examples.insert(shape, (query, outcome, plan));
+                        }
+                    }
+                    Err(failure) => failures.push(failure),
+                }
+            }
+        }
+    }
+    for (shape, (query, outcome, plan)) in &examples {
+        println!(
+            "{shape} {outcome:?} {:?}\n  {query}\n{plan}",
+            by_shape[shape]
+        );
+    }
+    println!(
+        "{outcomes:?}, {filters} scans with a filter, {} failures",
+        failures.len()
+    );
+    for failure in failures.iter().take(25) {
+        println!("FAILED {failure}");
+    }
+    assert!(failures.is_empty(), "{} queries differ", failures.len());
+    assert!(outcomes[&Outcome::Pushed] > 0 && outcomes[&Outcome::Split] > 0 && filters > 0);
+    if let Some(container) = container {
+        container.remove().await.expect("remove container");
+    }
+}

@@ -10,12 +10,12 @@ use crate::{
         dbconnection::{get_schema, query_arrow},
         DbConnectionPool,
     },
-    util::supported_functions::FunctionSupport,
+    util::{supported_functions::FunctionSupport, zoned_timestamps::ZonedTimestamps},
 };
 use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
-    common::Constraints,
+    common::{Constraints, DFSchema},
     sql::sqlparser::{
         dialect::GenericDialect,
         keywords::Keyword,
@@ -91,6 +91,7 @@ pub struct SqlTable<T: 'static, P: 'static> {
     pub(crate) dialect: Option<Arc<dyn Dialect + Send + Sync>>,
     constraints: Option<Constraints>,
     pub(crate) function_support: Option<FunctionSupport>,
+    zoned_timestamps: Option<ZonedTimestamps>,
     allow_physical_filter_pushdown: bool,
     allow_physical_sort_pushdown: bool,
 }
@@ -152,10 +153,14 @@ impl<T, P> SqlTable<T, P> {
             pool: Arc::clone(pool),
             schema: schema.into(),
             table_reference: table_reference.into(),
-            engine,
             dialect: pool.dialect(),
             constraints: None,
             function_support: None,
+            // `PostgreSQL` has no timestamp with a zone of its own, so nothing that names one
+            // is sent unless the caller says how.
+            zoned_timestamps: matches!(engine, Some(Engine::Postgres))
+                .then(ZonedTimestamps::default),
+            engine,
             allow_physical_filter_pushdown: true,
             allow_physical_sort_pushdown: true,
         }
@@ -165,6 +170,22 @@ impl<T, P> SqlTable<T, P> {
     pub fn with_function_support(mut self, function_support: Option<FunctionSupport>) -> Self {
         self.function_support = function_support;
         self
+    }
+
+    /// Sends the engine only the timestamps in a named zone that `zoned_timestamps` allows,
+    /// in the form it gives them. `None` sends every one as the dialect writes it.
+    #[must_use]
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+        self.zoned_timestamps = zoned_timestamps;
+        self
+    }
+
+    /// The form of a scan filter to write in SQL, or `None` to keep it local.
+    fn filter_to_push(&self, filter: &Expr) -> Option<Expr> {
+        match &self.zoned_timestamps {
+            Some(zoned) => zoned.rewrite_filter(filter, &DFSchema::try_from(self.schema()).ok()?),
+            None => Some(filter.clone()),
+        }
     }
 
     #[must_use]
@@ -239,7 +260,12 @@ impl<T, P> SqlTable<T, P> {
             let unparser = Unparser::new(dialect.as_ref());
             let filter_expr = filters
                 .iter()
-                .map(|f| unparser.expr_to_sql(f).map(|s| s.to_string()))
+                .map(|f| {
+                    let filter = self.filter_to_push(f).ok_or_else(|| {
+                        DataFusionError::Plan(format!("The source cannot evaluate the filter {f}"))
+                    })?;
+                    unparser.expr_to_sql(&filter).map(|s| s.to_string())
+                })
                 .collect::<std::result::Result<Vec<String>, DataFusionError>>()
                 .context(UnableToGenerateSQLDataFusionSnafu)?;
             format!("WHERE {}", filter_expr.join(" AND "))
@@ -288,6 +314,7 @@ impl<T, P> SqlTable<T, P> {
             self.dialect_arc(),
         )?
         .with_function_support(self.function_support.clone())
+        .with_zoned_timestamps(self.zoned_timestamps.clone())
         .with_allow_physical_filter_pushdown(self.allow_physical_filter_pushdown)
         .with_allow_physical_sort_pushdown(self.allow_physical_sort_pushdown);
         Ok(Arc::new(exec))
@@ -381,9 +408,12 @@ impl<T, P> TableProvider for SqlTable<T, P> {
                 // Use the same Unparser that scan_to_sql() uses for actual SQL
                 // generation, so the capability check matches what can really
                 // be converted to SQL for the target dialect.
-                match unparser.expr_to_sql(f) {
-                    Ok(_) => TableProviderFilterPushDown::Exact,
-                    Err(_) => TableProviderFilterPushDown::Unsupported,
+                match self
+                    .filter_to_push(f)
+                    .map(|filter| unparser.expr_to_sql(&filter))
+                {
+                    Some(Ok(_)) => TableProviderFilterPushDown::Exact,
+                    _ => TableProviderFilterPushDown::Unsupported,
                 }
             })
             .collect();
@@ -551,6 +581,7 @@ pub struct SqlExec<T, P> {
     properties: Arc<PlanProperties>,
     dialect: Arc<dyn Dialect + Send + Sync>,
     function_support: Option<FunctionSupport>,
+    zoned_timestamps: Option<ZonedTimestamps>,
     allow_physical_filter_pushdown: bool,
     allow_physical_sort_pushdown: bool,
 }
@@ -564,6 +595,7 @@ impl<T, P> Clone for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         }
@@ -592,6 +624,7 @@ impl<T, P> SqlExec<T, P> {
             )),
             dialect,
             function_support: None,
+            zoned_timestamps: None,
             allow_physical_filter_pushdown: true,
             allow_physical_sort_pushdown: true,
         })
@@ -602,6 +635,13 @@ impl<T, P> SqlExec<T, P> {
     #[must_use]
     pub fn with_function_support(mut self, function_support: Option<FunctionSupport>) -> Self {
         self.function_support = function_support;
+        self
+    }
+
+    /// See [`SqlTable::with_zoned_timestamps`].
+    #[must_use]
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+        self.zoned_timestamps = zoned_timestamps;
         self
     }
 
@@ -755,11 +795,20 @@ fn physical_expr_to_sql(
     expr: &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
     dialect: &dyn Dialect,
     function_support: Option<&FunctionSupport>,
+    zoned_timestamps: Option<&ZonedTimestamps>,
+    schema: &SchemaRef,
 ) -> Option<String> {
     let logical_expr = physical_expr_to_logical_expr(expr)?;
     if function_support.is_some_and(|support| !support.supports(&logical_expr, None)) {
         return None;
     }
+    let logical_expr = match zoned_timestamps {
+        Some(zoned) => {
+            let schema = DFSchema::try_from(Arc::clone(schema)).ok()?;
+            zoned.rewrite_filter(&logical_expr, &schema)?
+        }
+        None => logical_expr,
+    };
     let unparser = Unparser::new(dialect);
     unparser
         .expr_to_sql(&logical_expr)
@@ -950,6 +999,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         }))
@@ -981,6 +1031,8 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
                 &parent_filter.filter,
                 self.dialect(),
                 self.function_support.as_ref(),
+                self.zoned_timestamps.as_ref(),
+                &self.projected_schema,
             ) {
                 Some(sql_fragment) => {
                     accepted_filters.push(sql_fragment);
@@ -1016,6 +1068,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         };
@@ -1098,6 +1151,7 @@ impl<T: 'static, P: 'static> SqlExec<T, P> {
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
             function_support: self.function_support.clone(),
+            zoned_timestamps: self.zoned_timestamps.clone(),
             allow_physical_filter_pushdown: self.allow_physical_filter_pushdown,
             allow_physical_sort_pushdown: self.allow_physical_sort_pushdown,
         };
@@ -2492,25 +2546,49 @@ mod tests {
 
         #[test]
         fn test_column() {
-            let result = physical_expr_to_sql(&col("name"), default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &col("name"),
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("\"name\"".to_string()));
         }
 
         #[test]
         fn test_literal_int() {
-            let result = physical_expr_to_sql(&lit_i32(42), default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &lit_i32(42),
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("42".to_string()));
         }
 
         #[test]
         fn test_literal_string() {
-            let result = physical_expr_to_sql(&lit_str("hello"), default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &lit_str("hello"),
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("'hello'".to_string()));
         }
 
         #[test]
         fn test_literal_string_with_quote() {
-            let result = physical_expr_to_sql(&lit_str("it's"), default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &lit_str("it's"),
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("'it''s'".to_string()));
         }
 
@@ -2518,7 +2596,13 @@ mod tests {
         fn test_literal_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Null));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("NULL".to_string()));
         }
 
@@ -2526,7 +2610,13 @@ mod tests {
         fn test_binary_eq() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(BinaryExpr::new(col("age"), Operator::Gt, lit_i32(30)));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("(age > 30)".to_string()));
         }
 
@@ -2538,7 +2628,13 @@ mod tests {
                 Arc::new(BinaryExpr::new(col("b"), Operator::Eq, lit_str("x")));
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(BinaryExpr::new(left, Operator::And, right));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("((a > 1) AND (b = 'x'))".to_string()));
         }
 
@@ -2546,7 +2642,13 @@ mod tests {
         fn test_is_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(IsNullExpr::new(col("x")));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("x IS NULL".to_string()));
         }
 
@@ -2554,7 +2656,13 @@ mod tests {
         fn test_is_not_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(IsNotNullExpr::new(col("x")));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("x IS NOT NULL".to_string()));
         }
 
@@ -2564,7 +2672,13 @@ mod tests {
                 Arc::new(BinaryExpr::new(col("active"), Operator::Eq, lit_i32(1)));
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(NotExpr::new(inner));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("NOT (active = 1)".to_string()));
         }
 
@@ -2572,7 +2686,13 @@ mod tests {
         fn test_literal_bool() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-            let result = physical_expr_to_sql(&expr, default_dialect(), None);
+            let result = physical_expr_to_sql(
+                &expr,
+                default_dialect(),
+                None,
+                None,
+                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            );
             assert_eq!(result, Some("true".to_string()));
         }
     }

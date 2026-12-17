@@ -1,5 +1,6 @@
 use std::{collections::HashMap, path::Path, str::FromStr, sync::Arc};
 
+use crate::util::zoned_timestamps::ZonedTimestamps;
 use crate::{
     util::{self, ns_lookup::verify_ns_lookup_and_tcp_connect},
     UnsupportedTypeAction,
@@ -564,6 +565,17 @@ impl PostgresConnectionPool {
     pub fn with_io_runtime(mut self, handle: Handle) -> Self {
         self.io_handle = Some(handle);
         self
+    }
+
+    /// The timestamps in a named zone this server answers as `DataFusion` does, for
+    /// [`SqlTable::with_zoned_timestamps`](crate::sql::sql_provider_datafusion::SqlTable::with_zoned_timestamps).
+    /// Redshift lacks the functions they are written with, so it gets none.
+    #[must_use]
+    pub fn zoned_timestamps(&self) -> ZonedTimestamps {
+        match self.variant {
+            PostgresVariant::Default => ZonedTimestamps::postgres(),
+            PostgresVariant::Redshift => ZonedTimestamps::default(),
+        }
     }
 
     /// Returns a direct connection to the underlying database.

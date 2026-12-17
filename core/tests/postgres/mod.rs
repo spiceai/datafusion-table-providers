@@ -33,6 +33,8 @@ mod common;
 mod complex_destination;
 mod numeric_destination;
 mod schema;
+#[cfg(feature = "postgres-federation")]
+mod zoned_timestamps;
 
 async fn arrow_postgres_round_trip(
     port: usize,
