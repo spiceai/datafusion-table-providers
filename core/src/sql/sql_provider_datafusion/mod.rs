@@ -2544,51 +2544,73 @@ mod tests {
             &DefaultDialect {}
         }
 
+        /// No filter here names a zone.
+        fn physical_expr_to_sql(
+            expr: &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+            dialect: &dyn Dialect,
+            function_support: Option<&FunctionSupport>,
+        ) -> Option<String> {
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+            super::super::physical_expr_to_sql(expr, dialect, function_support, None, &schema)
+        }
+
+        #[test]
+        fn a_zoned_filter_is_sent_as_its_instant_or_not_at_all() {
+            use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+            use datafusion::physical_expr::expressions::CastExpr;
+            use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+
+            let in_zone =
+                |zone: &str| DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(zone)));
+            let schema = Arc::new(Schema::new(vec![Field::new("ts", in_zone("UTC"), true)]));
+            // 2026-12-06 00:00 in Seoul, which is 15:00 of the day before in UTC.
+            let bound = ScalarValue::TimestampNanosecond(
+                Some(1_796_482_800_000_000_000),
+                Some(Arc::from("Asia/Seoul")),
+            );
+            let filter: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+                Arc::new(BinaryExpr::new(
+                    Arc::new(CastExpr::new(col("ts"), in_zone("Asia/Seoul"), None)),
+                    Operator::GtEq,
+                    Arc::new(Literal::new(bound)),
+                ));
+            let sent = |zoned: ZonedTimestamps| {
+                super::super::physical_expr_to_sql(
+                    &filter,
+                    &PostgreSqlDialect {},
+                    None,
+                    Some(&zoned),
+                    &schema,
+                )
+            };
+            assert_eq!(
+                sent(ZonedTimestamps::postgres()).as_deref(),
+                Some("(\"ts\" >= CAST('2026-12-05T15:00:00+00:00' AS TIMESTAMP))")
+            );
+            assert_eq!(sent(ZonedTimestamps::default()), None);
+        }
+
         #[test]
         fn test_column() {
-            let result = physical_expr_to_sql(
-                &col("name"),
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&col("name"), default_dialect(), None);
             assert_eq!(result, Some("\"name\"".to_string()));
         }
 
         #[test]
         fn test_literal_int() {
-            let result = physical_expr_to_sql(
-                &lit_i32(42),
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&lit_i32(42), default_dialect(), None);
             assert_eq!(result, Some("42".to_string()));
         }
 
         #[test]
         fn test_literal_string() {
-            let result = physical_expr_to_sql(
-                &lit_str("hello"),
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&lit_str("hello"), default_dialect(), None);
             assert_eq!(result, Some("'hello'".to_string()));
         }
 
         #[test]
         fn test_literal_string_with_quote() {
-            let result = physical_expr_to_sql(
-                &lit_str("it's"),
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&lit_str("it's"), default_dialect(), None);
             assert_eq!(result, Some("'it''s'".to_string()));
         }
 
@@ -2596,13 +2618,7 @@ mod tests {
         fn test_literal_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Null));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("NULL".to_string()));
         }
 
@@ -2610,13 +2626,7 @@ mod tests {
         fn test_binary_eq() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(BinaryExpr::new(col("age"), Operator::Gt, lit_i32(30)));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("(age > 30)".to_string()));
         }
 
@@ -2628,13 +2638,7 @@ mod tests {
                 Arc::new(BinaryExpr::new(col("b"), Operator::Eq, lit_str("x")));
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(BinaryExpr::new(left, Operator::And, right));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("((a > 1) AND (b = 'x'))".to_string()));
         }
 
@@ -2642,13 +2646,7 @@ mod tests {
         fn test_is_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(IsNullExpr::new(col("x")));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("x IS NULL".to_string()));
         }
 
@@ -2656,13 +2654,7 @@ mod tests {
         fn test_is_not_null() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(IsNotNullExpr::new(col("x")));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("x IS NOT NULL".to_string()));
         }
 
@@ -2672,13 +2664,7 @@ mod tests {
                 Arc::new(BinaryExpr::new(col("active"), Operator::Eq, lit_i32(1)));
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(NotExpr::new(inner));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("NOT (active = 1)".to_string()));
         }
 
@@ -2686,13 +2672,7 @@ mod tests {
         fn test_literal_bool() {
             let expr: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-            let result = physical_expr_to_sql(
-                &expr,
-                default_dialect(),
-                None,
-                None,
-                &Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            );
+            let result = physical_expr_to_sql(&expr, default_dialect(), None);
             assert_eq!(result, Some("true".to_string()));
         }
     }

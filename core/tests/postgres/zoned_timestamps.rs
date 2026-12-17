@@ -438,6 +438,8 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
     .into()
 }
 
+/// `ZONED_TIMESTAMPS_PG_PORT` uses a server that runs already, `ZONED_TIMESTAMPS_SEEDS=1,2,3`
+/// other rows and dates, and `ZONED_TIMESTAMPS_ALL=1` every shape in every unit for each seed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zoned_timestamps_match_datafusion() {
     let port = crate::get_random_port();
@@ -455,39 +457,59 @@ async fn zoned_timestamps_match_datafusion() {
             ),
         ),
     };
-    let seed = std::env::var("ZONED_TIMESTAMPS_SEED").map_or(17_422, |s| s.parse().expect("seed"));
-    let writer = pool(port).await;
-    let count = create_rows(&writer, seed).await;
-    println!("seed {seed}, {count} rows");
-    let tables = Tables::new(pool(port).await, "zoned").await;
+    let list = |name: &str| -> Option<Vec<u64>> {
+        let values = std::env::var(name).ok()?;
+        Some(
+            values
+                .split(',')
+                .map(|s| s.parse().expect("seed"))
+                .collect(),
+        )
+    };
+    let all = std::env::var("ZONED_TIMESTAMPS_ALL").is_ok();
+    let seeds = list("ZONED_TIMESTAMPS_SEEDS").unwrap_or_else(|| vec![17_422, 17_423, 17_424]);
 
-    let mut rng = StdRng::seed_from_u64(seed);
     let mut outcomes: BTreeMap<Outcome, usize> = BTreeMap::new();
     let mut by_shape: BTreeMap<usize, BTreeMap<Outcome, usize>> = BTreeMap::new();
     let mut filters = 0;
     let mut failures = vec![];
     let mut examples = BTreeMap::new();
-    for zone in ZONES {
-        for unit in ["day", "week", "month", "quarter", "year"] {
-            for (shape, query) in shapes(zone, unit, &mut rng).into_iter().enumerate() {
-                match tables.check(&query).await {
-                    Ok(Checked {
-                        outcome,
-                        filtered,
-                        plan,
-                    }) => {
-                        filters += usize::from(filtered);
-                        *outcomes.entry(outcome).or_default() += 1;
-                        *by_shape
-                            .entry(shape)
-                            .or_default()
-                            .entry(outcome)
-                            .or_default() += 1;
-                        if zone == "Asia/Seoul" && unit == "day" {
-                            examples.insert(shape, (query, outcome, plan));
-                        }
+    for (run, seed) in seeds.iter().enumerate() {
+        let writer = pool(port).await;
+        let count = create_rows(&writer, *seed).await;
+        println!("seed {seed}, {count} rows");
+        let tables = Tables::new(pool(port).await, "zoned").await;
+        let mut rng = StdRng::seed_from_u64(*seed);
+        for (zone_at, zone) in ZONES.into_iter().enumerate() {
+            let mut units = vec!["day", "week", "month", "quarter", "year"];
+            if !all {
+                units = vec![units[rng.random_range(0..units.len())]];
+            }
+            for unit in units {
+                for (shape, query) in shapes(zone, unit, &mut rng).into_iter().enumerate() {
+                    // Between them, the seeds run every shape in every zone.
+                    if !all && (shape + zone_at) % seeds.len() != run {
+                        continue;
                     }
-                    Err(failure) => failures.push(failure),
+                    match tables.check(&query).await {
+                        Ok(Checked {
+                            outcome,
+                            filtered,
+                            plan,
+                        }) => {
+                            filters += usize::from(filtered);
+                            *outcomes.entry(outcome).or_default() += 1;
+                            *by_shape
+                                .entry(shape)
+                                .or_default()
+                                .entry(outcome)
+                                .or_default() += 1;
+                            if zone == "Asia/Seoul" {
+                                examples.insert(shape, (query, outcome, plan));
+                            }
+                        }
+                        Err(failure) => failures.push(format!("with seed {seed}: {failure}")),
+                    }
                 }
             }
         }

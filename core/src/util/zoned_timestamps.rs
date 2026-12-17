@@ -1745,11 +1745,17 @@ impl ScalarUDFImpl for RemoteFunction {
 #[cfg(test)]
 mod tests {
     use datafusion::{
-        arrow::datatypes::Schema,
+        arrow::{
+            array::{
+                ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, TimestampNanosecondArray,
+            },
+            datatypes::{Int32Type, IntervalMonthDayNanoType, Schema, TimestampNanosecondType},
+            util::pretty::pretty_format_batches,
+        },
         datasource::{empty::EmptyTable, provider_as_source},
         execution::context::SessionContext,
         logical_expr::LogicalPlanBuilder,
-        optimizer::OptimizerContext,
+        optimizer::{analyzer::type_coercion::TypeCoercion, AnalyzerRule, OptimizerContext},
         sql::unparser::{dialect::PostgreSqlDialect, Unparser},
     };
 
@@ -2156,5 +2162,299 @@ mod tests {
             let facts = ZoneFacts::new(0, &[change]);
             assert_eq!(facts.starts[0] == Starts::Unlike, unlike, "{change:?}");
         }
+    }
+
+    /// What `PostgreSQL` documents for the functions the rule writes, so that a plan made for
+    /// it runs here.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Model(RemoteFunction);
+
+    impl ScalarUDFImpl for Model {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn schema_name(&self, args: &[Expr]) -> Result<String> {
+            self.0.schema_name(args)
+        }
+
+        fn signature(&self) -> &Signature {
+            self.0.signature()
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            self.0.return_type(arg_types)
+        }
+
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+            self.0.return_field_from_args(args)
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let nanos = |value: &ArrayRef| value.as_primitive::<TimestampNanosecondType>().clone();
+            let has_zone =
+                |data_type: &DataType| matches!(data_type, DataType::Timestamp(_, Some(_)));
+            let columns = ColumnarValue::values_to_arrays(&args.args)?;
+            let returns = args.return_field.data_type().clone();
+            let result: ArrayRef = match (self.name(), columns.as_slice()) {
+                (PARENTHESES, [value]) => Arc::clone(value),
+                (SAME_INSTANT, [value]) => {
+                    assert!(has_zone(value.data_type()), "a local time is no instant");
+                    Arc::new(nanos(value).with_data_type(returns))
+                }
+                ("make_interval", [.., seconds]) => Arc::new(
+                    seconds
+                        .as_primitive::<Int32Type>()
+                        .unary::<_, IntervalMonthDayNanoType>(|seconds| {
+                            IntervalMonthDayNanoType::make_value(0, 0, i64::from(seconds) * NANOS)
+                        }),
+                ),
+                // `UTC` or an offset east of it. An instant becomes
+                // that clock's time and a time on that clock an instant.
+                (TIMEZONE, [offset, value]) => {
+                    let sign = if has_zone(value.data_type()) { 1 } else { -1 };
+                    assert_ne!(has_zone(value.data_type()), has_zone(&returns));
+                    let offsets: Vec<Option<i64>> = match offset.data_type() {
+                        DataType::Utf8 => offset
+                            .as_string::<i32>()
+                            .iter()
+                            .map(|zone| {
+                                assert_eq!(zone, Some("UTC"));
+                                Some(0)
+                            })
+                            .collect(),
+                        _ => offset
+                            .as_primitive::<IntervalMonthDayNanoType>()
+                            .iter()
+                            .map(|offset| offset.map(|offset| offset.nanoseconds))
+                            .collect(),
+                    };
+                    {
+                        let value = nanos(value);
+                        let moved = value
+                            .iter()
+                            .zip(offsets)
+                            .map(|(value, offset)| Some(value? + sign * offset?));
+                        Arc::new(TimestampNanosecondArray::from_iter(moved).with_data_type(returns))
+                    }
+                }
+                // How many of the sorted bounds are not above the value.
+                (LOOKUP, [value, _]) => {
+                    let ColumnarValue::Scalar(ScalarValue::Utf8(Some(bounds))) = &args.args[1]
+                    else {
+                        panic!("the bounds are a literal");
+                    };
+                    let bounds: Vec<_> = bounds
+                        .trim_matches(['{', '}'])
+                        .split(',')
+                        .map(|bound| bound.trim_matches('"'))
+                        .map(|bound| match bound.strip_suffix("+00") {
+                            _ if bound == "-infinity" => i64::MIN,
+                            time => {
+                                // `PostgreSQL` would ignore the offset of a zone-less time.
+                                assert_eq!(time.is_some(), has_zone(value.data_type()), "{bound}");
+                                time.unwrap_or(bound)
+                                    .parse::<NaiveDateTime>()
+                                    .or_else(|_| time.unwrap_or(bound).replace(' ', "T").parse())
+                                    .expect("a time")
+                                    .and_utc()
+                                    .timestamp()
+                                    * NANOS
+                            }
+                        })
+                        .collect();
+                    assert!(bounds.is_sorted(), "`width_bucket` needs sorted bounds");
+                    Arc::new(nanos(value).unary::<_, Int32Type>(|value| {
+                        i32::try_from(bounds.partition_point(|bound| *bound <= value))
+                            .expect("a place")
+                    }))
+                }
+                ("array_element", [lists, places]) => Arc::new(
+                    lists
+                        .as_list::<i32>()
+                        .iter()
+                        .zip(places.as_primitive::<Int32Type>())
+                        .map(|(list, place)| {
+                            let (list, place) = (list?, usize::try_from(place?).ok()?);
+                            let list = list.as_primitive::<Int32Type>();
+                            (1..=list.len())
+                                .contains(&place)
+                                .then(|| list.value(place - 1))
+                        })
+                        .collect::<Int32Array>(),
+                ),
+                (name, args) => panic!("no model of `{name}` with {} arguments", args.len()),
+            };
+            Ok(ColumnarValue::Array(result))
+        }
+    }
+
+    const NANOS: i64 = 1_000_000_000;
+
+    /// `plan` with a [`Model`] for each function of the engine, and how many there are.
+    fn modelled(plan: LogicalPlan) -> (LogicalPlan, usize) {
+        let mut models = 0;
+        let plan = plan
+            .transform_up(|node| {
+                node.map_expressions(|expr| {
+                    expr.transform_up(|expr| {
+                        let Expr::ScalarFunction(function) = &expr else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let Some(remote) = function.func.inner().downcast_ref::<RemoteFunction>()
+                        else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        models += 1;
+                        let model = Model(RemoteFunction {
+                            sql_name: remote.sql_name,
+                            returns: match &remote.returns {
+                                Returns::Timestamp { zone, name } => Returns::Timestamp {
+                                    zone: zone.clone(),
+                                    name: name.clone(),
+                                },
+                                Returns::Other(data_type) => Returns::Other(data_type.clone()),
+                            },
+                            signature: remote.signature.clone(),
+                        });
+                        Ok(Transformed::yes(Expr::ScalarFunction(
+                            ScalarFunction::new_udf(
+                                Arc::new(ScalarUDF::new_from_impl(model)),
+                                function.args.clone(),
+                            ),
+                        )))
+                    })
+                })
+            })
+            .expect("transform")
+            .data;
+        // A zoned value and a constant in UTC are one type to the engine. Here the cast
+        // between them, which keeps the instant, has to be written out.
+        let plan = TypeCoercion::new()
+            .analyze(plan, &session_in("UTC"))
+            .expect("coercion");
+        (plan, models)
+    }
+
+    /// The rows `plan` gives, as sorted text.
+    async fn answer(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<String> {
+        let state = ctx.state();
+        let plan = state
+            .query_planner()
+            .create_physical_plan(plan, &state)
+            .await
+            .expect("physical plan");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("rows");
+        let mut rows: Vec<_> = pretty_format_batches(&batches)
+            .expect("text")
+            .to_string()
+            .lines()
+            .skip(3)
+            .map(str::to_string)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// The plan the rule writes gives `DataFusion`'s own answer, around every change of offset
+    /// of zones that differ in what they do at a local midnight. This runs without a server:
+    /// that `PostgreSQL`'s functions do what [`Model`] does is for the integration test
+    /// `zoned_timestamps_match_datafusion`.
+    #[tokio::test]
+    async fn the_plan_gives_the_answer_datafusion_does() {
+        let (mut compared, mut rows) = (0, 0);
+        for zone in [
+            "Asia/Seoul",          // skips midnights until 1961, never repeats one
+            "America/New_York",    // changes at 02:00
+            "America/Havana",      // repeats a midnight every autumn
+            "America/Sao_Paulo",   // skipped midnights until 2018
+            "Asia/Tokyo",          // repeats midnights 1948-1951
+            "Atlantic/Azores",     // repeats a midnight every autumn
+            "Asia/Kathmandu",      // +05:45
+            "Australia/Lord_Howe", // half-hour daylight saving
+            "Pacific/Apia",        // skips 2011-12-30
+            "America/Phoenix",     // repeats the midnight that starts 1944, then goes back
+            "Africa/Monrovia",     // an offset with seconds until 1972
+            "America/Sitka",       // repeats a whole day in 1867
+            "-03:30",
+        ] {
+            let offsets: Tz = zone.parse().expect(zone);
+            let noon = offsets.with_ymd_and_hms(1970, 1, 1, 12, 0, 0).unwrap();
+            let mut instants = vec![noon.timestamp() * NANOS, 1_781_000_000 * NANOS];
+            for change in offset_changes(offsets) {
+                for minutes in [-1440, -90, -60, -30, 0, 30, 60, 90, 180, 1440] {
+                    instants.push((change.at + minutes * 60) * NANOS);
+                }
+                instants.push(change.at * NANOS - 1_000);
+            }
+            let instants: Vec<_> = instants.into_iter().map(Some).chain([None]).collect();
+            rows += instants.len();
+            let ts2 = instants.iter().rev().copied().collect::<Vec<_>>();
+            let in_utc = |instants| -> ArrayRef {
+                Arc::new(TimestampNanosecondArray::from(instants).with_timezone("UTC"))
+            };
+            let ids: ArrayRef = Arc::new(Int64Array::from_iter_values((0..).take(instants.len())));
+            let batch = RecordBatch::try_from_iter_with_nullable([
+                ("id", ids, true),
+                ("ts", in_utc(instants), true),
+                ("ts2", in_utc(ts2), true),
+            ])
+            .expect("batch");
+            let ctx = SessionContext::new();
+            ctx.register_batch("t", batch).expect("register");
+
+            let z = format!("ts AT TIME ZONE '{zone}'");
+            let mut queries = vec![
+                format!(
+                    "SELECT id, {z}, date_trunc('minute', {z}), date_trunc('second', {z}), \
+                     CAST({z} AS DATE) AS d, {z} AT TIME ZONE 'UTC' AS u FROM t"
+                ),
+                format!(
+                    "SELECT id, extract(year FROM {z}), extract(isoyear FROM {z}), \
+                     extract(quarter FROM {z}), extract(month FROM {z}), extract(week FROM {z}) \
+                     FROM t"
+                ),
+                format!(
+                    "SELECT id, extract(doy FROM {z}), extract(day FROM {z}), \
+                     extract(dow FROM {z}), extract(isodow FROM {z}), extract(hour FROM {z}), \
+                     extract(minute FROM {z}) FROM t"
+                ),
+                format!("SELECT id FROM t WHERE {z} >= '1950-06-01' AND {z} < TIMESTAMP '2030-12-15 00:00:00'"),
+                format!("SELECT id FROM t WHERE {z} BETWEEN '1915-06-15' AND '1999-12-15'"),
+                format!("SELECT id FROM t WHERE {z} IN (TIMESTAMP '1970-01-01 12:00:00', ts2)"),
+                format!("SELECT CASE WHEN id % 2 = 0 THEN {z} ELSE ts2 AT TIME ZONE '{zone}' END AS c FROM t"),
+            ];
+            for unit in LOCAL_UNITS {
+                let d = format!("date_trunc('{unit}', {z})");
+                queries.push(format!("SELECT id, {d} FROM t"));
+                queries.push(format!(
+                    "SELECT {d} AS d, count(*), max({z}) FROM t GROUP BY 1"
+                ));
+                queries.push(format!("SELECT id FROM t WHERE {d} > '1967-07-01'"));
+            }
+            for query in queries {
+                let plan = ctx.sql(&query).await.expect(&query);
+                let plan = ctx.state().optimize(plan.logical_plan()).expect(&query);
+                let zones = ZonedTimestamps::postgres();
+                let rewritten = rewrite(&zones, plan.clone());
+                assert!(zones.supports_plan(&rewritten), "{query}");
+                let (rewritten, models) = modelled(rewritten);
+                // A bound is a constant in UTC. All else needs a function of the engine.
+                let in_engine = !query.contains("WHERE ts AT TIME ZONE");
+                assert_eq!(models > 0, in_engine, "{query}");
+                let expected = answer(&ctx, &plan).await;
+                assert!(expected.len() > 1, "{query}");
+                let actual = answer(&ctx, &rewritten).await;
+                assert_eq!(expected.len(), actual.len(), "{query}");
+                for (expected, actual) in expected.iter().zip(&actual) {
+                    assert_eq!(expected, actual, "{query}");
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 13 * 25);
+        assert!(rows > 15_000, "{rows}");
     }
 }
