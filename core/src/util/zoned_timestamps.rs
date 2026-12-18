@@ -2128,6 +2128,58 @@ mod tests {
         }
     }
 
+    /// `PostgreSQL` reads more text as a time than `DataFusion` does, and ignores an offset or a
+    /// zone in it where it reads a `timestamp` or a `date`. The plan holds `TIMESTAMPTZ '…'` as
+    /// a `timestamp` too, so nothing says which of the two a query asks for. A cast of such a
+    /// constant stays local, where `DataFusion` rejects the text.
+    #[tokio::test]
+    async fn a_constant_that_only_postgres_reads_is_not_cast_there() {
+        for constant in [
+            "TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'",
+            "TIMESTAMP '2026-12-05 12:00:00 AM +09:00'",
+            "CAST('2026-12-05 00:00:00 PST' AS TIMESTAMP WITH TIME ZONE)",
+            "TIMESTAMPTZ 'Dec 5 2026 00:00:00 +09:00'",
+            "TIMESTAMPTZ '20261205T000000+0900'",
+            "TRY_CAST('2026-12-05 12:00:00 AM +09:00' AS TIMESTAMP)",
+            "DATE '2026-12-05 12:00:00 AM +09:00'",
+            // Nothing says that these hold no offset.
+            "TIMESTAMP 'Dec 5 2026 00:00:00'",
+            "TIMESTAMP 'today'",
+            "DATE 'Dec 5 2026'",
+        ] {
+            for sql in [
+                format!("SELECT id FROM t WHERE ts < {constant}"),
+                format!("SELECT id FROM t WHERE nts < {constant}"),
+                format!("SELECT {constant} AS x FROM t"),
+                format!("SELECT count(CASE WHEN nts < {constant} THEN 1 END) AS n FROM t"),
+                format!("SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE nts < {constant})"),
+            ] {
+                for zones in [ZonedTimestamps::postgres(), ZonedTimestamps::default()] {
+                    assert!(!zones.supports_plan(&plan(&sql).await), "{sql}");
+                    assert_eq!(sent(&zones, &sql).await, None, "{sql}");
+                }
+            }
+        }
+        // These hold no offset, and `DataFusion` reads the last two itself.
+        for (constant, sent_as) in [
+            ("TIMESTAMPTZ 'infinity'", "CAST('infinity' AS TIMESTAMP)"),
+            ("TIMESTAMP '-infinity'", "CAST('-infinity' AS TIMESTAMP)"),
+            ("TIMESTAMP ' Infinity'", "CAST(' Infinity' AS TIMESTAMP)"),
+            ("DATE 'infinity'", "CAST('infinity' AS DATE)"),
+            (
+                "TIMESTAMP '2026-12-05 00:00:00'",
+                "CAST('2026-12-05 00:00:00' AS TIMESTAMP)",
+            ),
+            ("CAST(NULL AS TIMESTAMP)", "CAST(NULL AS TIMESTAMP)"),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE nts < {constant}");
+            for zones in [ZonedTimestamps::postgres(), ZonedTimestamps::default()] {
+                let sent = sent(&zones, &sql).await.expect(&sql);
+                assert!(sent.contains(sent_as), "{sql}\n{sent}");
+            }
+        }
+    }
+
     /// Text that is no constant goes through a `timestamptz`, which has the offset applied.
     #[tokio::test]
     async fn text_with_an_offset_is_read_as_a_timestamptz() {

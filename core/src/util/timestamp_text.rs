@@ -7,6 +7,12 @@
 //! `DataFusion` reads, and any other text is made a `timestamptz` first, which a session in UTC
 //! reads as `DataFusion` does.
 //!
+//! `PostgreSQL` also reads text that `DataFusion` does not, such as
+//! `'2026-12-05 12:00:00 AM +09:00'`. There is then nothing of `DataFusion`'s to send in its
+//! place, and the plan cannot tell `TIMESTAMPTZ '…'` from `TIMESTAMP '…'`, so a cast of such a
+//! constant to a `timestamp` or a `date` stays local, where it fails as it does on any other
+//! table. Only [`WITHOUT_A_ZONE`] is sent as written.
+//!
 //! A cast to whole seconds or milliseconds stays local: the unparser leaves out the precision.
 
 use chrono::Datelike;
@@ -29,6 +35,10 @@ use super::{
 
 /// The functions that read text next to a timestamp as one.
 const ONE_TYPE: [&str; 5] = ["coalesce", "date_bin", "greatest", "least", "nullif"];
+
+/// The text that `PostgreSQL` reads as a time and `DataFusion` does not read, and that is known
+/// to hold no offset and no zone for `PostgreSQL` to ignore.
+const WITHOUT_A_ZONE: [&str; 2] = ["infinity", "-infinity"];
 
 /// A plan or an expression, with the offsets applied that the engine would ignore.
 pub(super) struct Applied<T> {
@@ -111,7 +121,8 @@ fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
                 Ok(match expr {
                     Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
                         is_coarse(field.data_type())
-                            || (ignores_offsets(field.data_type()) && !is_constant(expr))
+                            || (ignores_offsets(field.data_type())
+                                && (!is_constant(expr) || !is_read(expr, field.data_type())))
                     }
                     expr => text_in_utc(expr, &timestamp).is_some(),
                 })
@@ -232,6 +243,11 @@ impl Offsets<'_> {
             return false;
         }
         if is_constant(expr) {
+            // What only `PostgreSQL` reads may hold an offset, which it would ignore here.
+            if !is_read(expr, data_type) {
+                self.incomplete = true;
+                return false;
+            }
             return self.apply(expr, data_type);
         }
         if !self.is_postgres {
@@ -329,13 +345,8 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
     if text.chars().skip(8).all(is_plain) {
         return None;
     }
-    let read = |data_type: &DataType| {
-        ScalarValue::Utf8(Some(text.to_string()))
-            .cast_to(data_type)
-            .ok()
-    };
     let (time, format) = if *data_type == DataType::Date32 {
-        match read(data_type)? {
+        match read(text, data_type)? {
             ScalarValue::Date32(Some(days)) => {
                 let day = Date32Type::to_naive_date_opt(days)?;
                 (day.and_time(chrono::NaiveTime::MIN), "%m-%d")
@@ -343,11 +354,7 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
             _ => return None,
         }
     } else {
-        // Microseconds reach further than nanoseconds.
-        let time = [TimeUnit::Nanosecond, TimeUnit::Microsecond]
-            .iter()
-            .find_map(|unit| read(&DataType::Timestamp(*unit, None)))?;
-        let time = match time {
+        let time = match read(text, data_type)? {
             // `PostgreSQL` would round it to a microsecond.
             ScalarValue::TimestampNanosecond(Some(nanos), _) if nanos % 1_000 != 0 => {
                 return Some(None)
@@ -371,6 +378,41 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
     };
     let in_utc = ScalarValue::Utf8(Some(in_utc));
     Some(Some(in_utc.cast_to(&value.data_type()).ok()?))
+}
+
+/// What `DataFusion` reads in `text` as a `data_type`: a day, or else a timestamp.
+fn read(text: &str, data_type: &DataType) -> Option<ScalarValue> {
+    let read = |data_type: &DataType| {
+        ScalarValue::Utf8(Some(text.to_string()))
+            .cast_to(data_type)
+            .ok()
+    };
+    if *data_type == DataType::Date32 {
+        return read(data_type);
+    }
+    // Microseconds reach further than nanoseconds.
+    [TimeUnit::Nanosecond, TimeUnit::Microsecond]
+        .iter()
+        .find_map(|unit| read(&DataType::Timestamp(*unit, None)))
+}
+
+/// Whether the constant `expr`, which is cast to `data_type`, is one that `DataFusion` reads
+/// too, or one of [`WITHOUT_A_ZONE`]. Anything that is not text is.
+fn is_read(expr: &Expr, data_type: &DataType) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return true;
+    };
+    let value = match value {
+        ScalarValue::Dictionary(_, value) => value.as_ref(),
+        value => value,
+    };
+    let Some(Some(text)) = value.try_as_str() else {
+        return true;
+    };
+    WITHOUT_A_ZONE
+        .iter()
+        .any(|known| text.trim().eq_ignore_ascii_case(known))
+        || read(text, data_type).is_some()
 }
 
 /// Whether `PostgreSQL` ignores an offset in text it reads as a `data_type`.
@@ -494,6 +536,16 @@ mod tests {
             "",
         ] {
             assert_eq!(text_in_utc(&text(same), &timestamp), None, "{same}");
+        }
+        // What `DataFusion` reads starts with a digit, so nothing that it reads with an offset
+        // is left as written for another start.
+        for unread in [
+            " 2026-12-05T00:00:00+09:00",
+            "+2026-12-05T00:00:00+09:00",
+            "Dec 5 2026 00:00:00 +09:00",
+        ] {
+            assert_eq!(read(unread, &timestamp), None, "{unread}");
+            assert_eq!(read(unread, &DataType::Date32), None, "{unread}");
         }
         // `PostgreSQL` would round it.
         let finer = text("2026-12-05T00:00:00.0000005+09:00");

@@ -660,9 +660,19 @@ async fn text_with_an_offset_matches_datafusion() {
             .await
             .expect("create");
         let tables = Tables::new(pool(port).await, "offsets").await;
-        let (pushed, split) = (Outcome::Pushed, Outcome::Split);
+        let (pushed, split, invalid) = (Outcome::Pushed, Outcome::Split, Outcome::Invalid);
         for (query, outcome) in [
             ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05T00:00:00.6+09:00'", pushed),
+            // `PostgreSQL` reads this text, which `DataFusion` does not, and would ignore the
+            // offset or the zone in it: rows 1 and 2 are on the other side of each bound then.
+            ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'", invalid),
+            (
+                "SELECT id FROM t \
+                 WHERE ts < CAST('2026-12-04 08:00:00 PST' AS TIMESTAMP WITH TIME ZONE)",
+                invalid,
+            ),
+            ("SELECT id FROM t WHERE nts < TIMESTAMP 'Dec 5 2026 00:00:00 +09:00'", invalid),
+            ("SELECT id FROM t WHERE CAST(ts AS DATE) = DATE 'Dec 5 2026'", invalid),
             ("SELECT id FROM t WHERE nts = '2026-12-05T00:00:00+09:00'", pushed),
             ("SELECT id FROM t WHERE nts = '2026-12-05T10:00:00+09:00'", pushed),
             ("SELECT id, CAST(txt AS TIMESTAMP) AS x, CAST(txt AS DATE) AS y FROM t", pushed),
@@ -711,6 +721,47 @@ async fn text_with_an_offset_matches_datafusion() {
                 Err(failure) => panic!("sessions in {session_zone}: {failure}"),
             };
             assert_eq!(checked.outcome, outcome, "{query}\n{}", checked.plan);
+        }
+
+        // It fails as it does on the copy in memory, with the text that was not read.
+        let unread = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'";
+        let local = Tables::run(&tables.local, unread).await.expect_err(unread);
+        let federated = Tables::run(&tables.federated, unread)
+            .await
+            .expect_err(unread);
+        assert_eq!(federated, local, "{unread}");
+        assert!(local.contains("AM +09:00"), "{local}");
+        println!("{unread}\n  fails with: {}", federated.replace('\n', " "));
+
+        // `PostgreSQL` alone reads these too, and they hold no offset to ignore. They are sent
+        // as written, so its own answer is the reference.
+        for condition in [
+            "ts < TIMESTAMPTZ 'infinity'",
+            "nts > TIMESTAMP '-infinity'",
+            "CAST(ts AS DATE) < DATE 'infinity'",
+        ] {
+            let query = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+            let (actual, plan) = Tables::run(&tables.federated, &query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let own = format!("SELECT id FROM offsets WHERE {condition} ORDER BY id");
+            let expected: Vec<String> = writer
+                .connect_direct()
+                .await
+                .expect("connect")
+                .conn
+                .query(&own, &[])
+                .await
+                .expect(&own)
+                .iter()
+                .map(|row| row.get::<_, i64>(0).to_string())
+                .collect();
+            assert_eq!(expected, ["1", "2", "3", "4"], "{own}");
+            assert_eq!(rows(&actual, true), expected, "{query}\n{plan}");
+            assert!(
+                plan.contains(" WHERE ") && !plan.contains("FilterExec"),
+                "{plan}"
+            );
         }
 
         let fields = ["id", "ts"].map(|name| {
