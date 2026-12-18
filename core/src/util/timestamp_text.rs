@@ -73,6 +73,9 @@ pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Appl
                 | LogicalPlan::TableScan(_)
         );
         node.map_expressions(|expr| {
+            if !may_hold_an_offset_in(&expr)? {
+                return Ok(Transformed::no(expr));
+            }
             let before = keeps_names.then(|| (expr.clone(), expr.schema_name().to_string()));
             let applied = match &schema {
                 Some(schema) => apply_offsets_in(expr, schema, keeps_names, is_postgres),
@@ -114,20 +117,10 @@ fn mixes_text_and_time(union: &Union) -> bool {
 
 /// Whether there is anything in `plan` for [`Offsets`] to look at.
 fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
-    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
-            found = expr.exists(|expr| {
-                Ok(match expr {
-                    Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
-                        is_coarse(field.data_type())
-                            || (ignores_offsets(field.data_type())
-                                && (!is_constant(expr) || !is_read(expr, field.data_type())))
-                    }
-                    expr => text_in_utc(expr, &timestamp).is_some(),
-                })
-            })?;
+            found = may_hold_an_offset_in(expr)?;
             Ok(if found {
                 TreeNodeRecursion::Stop
             } else {
@@ -138,9 +131,48 @@ fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
+/// Whether there is anything in `expr` for [`Offsets`] to look at: a cast it may have to
+/// change or to refuse, or text with an offset. Without one, [`Offsets`] changes nothing and
+/// leaves nothing.
+fn may_hold_an_offset_in(expr: &Expr) -> Result<bool> {
+    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    expr.exists(|expr| {
+        Ok(match expr {
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                is_coarse(field.data_type())
+                    || (ignores_offsets(field.data_type())
+                        && (!is_constant(expr) || !is_read(expr, field.data_type())))
+            }
+            expr => text_in_utc(expr, &timestamp).is_some(),
+        })
+    })
+}
+
 /// Applies the offsets in one expression over the columns of `schema`. `keeps_names` is for
 /// one that a column is named after.
 pub(super) fn apply_offsets_in(
+    expr: Expr,
+    schema: &DFSchema,
+    keeps_names: bool,
+    is_postgres: bool,
+) -> Result<Applied<Expr>> {
+    // Most expressions hold no time at all, and are passed on without being rebuilt.
+    if !may_hold_an_offset_in(&expr)? {
+        debug_assert!(
+            apply_each_offset_in(expr.clone(), schema, keeps_names, is_postgres)
+                .is_ok_and(|applied| !applied.result.transformed && !applied.incomplete),
+            "an offset to apply in {expr}"
+        );
+        return Ok(Applied {
+            result: Transformed::no(expr),
+            incomplete: false,
+        });
+    }
+    apply_each_offset_in(expr, schema, keeps_names, is_postgres)
+}
+
+/// [`apply_offsets_in`], for an expression that may hold one.
+fn apply_each_offset_in(
     expr: Expr,
     schema: &DFSchema,
     keeps_names: bool,

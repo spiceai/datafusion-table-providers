@@ -585,7 +585,7 @@ impl ZonedTimestamps {
             .fields()
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
-        if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
+        if !zoned_column && !mentions_a_zone_itself(&unqualified, &|| schema).ok()? {
             return Some(if offsets_applied {
                 (unqualified, true)
             } else {
@@ -841,7 +841,13 @@ fn mentions_a_zone(plan: &LogicalPlan) -> Result<bool> {
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
         if !found {
-            let scope = expression_scope(node).unwrap_or_else(|| Arc::new(DFSchema::empty()));
+            // Only the type of a function is looked up in the columns the node reads.
+            let scope = OnceCell::new();
+            let scope = || -> &DFSchema {
+                scope.get_or_init(|| {
+                    expression_scope(node).unwrap_or_else(|| Arc::new(DFSchema::empty()))
+                })
+            };
             node.apply_expressions(|expr| {
                 found = mentions_a_zone_itself(expr, &scope)?;
                 Ok(if found {
@@ -862,7 +868,7 @@ fn mentions_a_zone(plan: &LogicalPlan) -> Result<bool> {
 
 /// Whether `expr` makes a timestamp in a zone other than UTC out of the columns of `schema`.
 /// A column of such a type is found in the schema it comes from.
-fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+fn mentions_a_zone_itself<'a>(expr: &Expr, schema: &dyn Fn() -> &'a DFSchema) -> Result<bool> {
     expr.exists(|node| {
         Ok(match node {
             Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
@@ -881,7 +887,7 @@ fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             Expr::ScalarFunction(function) => {
                 is_marker(function) && !replaces_text(function)
                     || node
-                        .get_type(schema)
+                        .get_type(schema())
                         .map_or(true, |data_type| holds_a_zone(&data_type))
             }
             _ => false,
