@@ -729,7 +729,8 @@ fn zone_of(data_type: &DataType) -> Option<&Arc<str>> {
     }
 }
 
-fn is_utc(zone: &str) -> bool {
+/// Whether a zone name is one of the names of UTC that the Arrow types here carry.
+pub(crate) fn is_utc(zone: &str) -> bool {
     ["utc", "z", "+00:00", "etc/utc"]
         .iter()
         .any(|name| zone.eq_ignore_ascii_case(name))

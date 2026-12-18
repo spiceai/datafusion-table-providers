@@ -1592,6 +1592,143 @@ async fn test_postgres_dml_with_a_timestamp_between_two_microseconds(
     );
 }
 
+/// The ids that a query of `PostgreSQL`'s own returns, in a UTC session.
+async fn ids_in_postgres(port: usize, sql: &str) -> Vec<i32> {
+    let pool = common::get_postgres_connection_pool(port)
+        .await
+        .expect("pool");
+    let db_conn = pool.connect_direct().await.expect("connect");
+    db_conn
+        .conn
+        .batch_execute("SET timezone TO 'UTC'")
+        .await
+        .expect("set the zone");
+    let rows = db_conn.conn.query(sql, &[]).await.expect(sql);
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+/// The UPDATE and DELETE statements carry no zone, and `PostgreSQL` reads a `timestamptz` in the
+/// zone of its session. A statement that converts a timestamp to a named zone is refused: sent
+/// without the zone, it changes the rows of the UTC hour or day, not of the one asked for.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_postgres_dml_refuses_a_timestamp_in_a_named_zone(
+    container_manager: &Mutex<ContainerManager>,
+) {
+    let mut cm = container_manager.lock().await;
+    if !cm.claimed {
+        cm.claimed = true;
+        start_container(&mut cm).await;
+    }
+    let port = cm.port;
+    let table_name = "dml_named_zone";
+
+    let pool = common::get_postgres_connection_pool(port)
+        .await
+        .expect("pool");
+    let db_conn = pool.connect_direct().await.expect("connect");
+    // 48 rows, one an hour from 2026-03-04 00:00 UTC. Seoul is nine hours ahead, with no
+    // daylight saving time.
+    db_conn
+        .conn
+        .batch_execute(&format!(
+            r#"CREATE TABLE "{table_name}" (id INT, ts TIMESTAMPTZ, wall TIMESTAMP);
+               INSERT INTO "{table_name}"
+               SELECT n, TIMESTAMPTZ '2026-03-04 00:00:00+00' + make_interval(hours => n), NULL
+               FROM generate_series(0, 47) AS n;"#
+        ))
+        .await
+        .expect("create table");
+    let pool = Arc::new(pool);
+    let sqltable_pool: Arc<DynPostgresConnectionPool> = Arc::clone(&pool) as _;
+    let read_provider = Arc::new(
+        SqlTable::new("postgres", &sqltable_pool, table_name, None)
+            .await
+            .expect("SqlTable"),
+    );
+    let schema = read_provider.schema();
+    let postgres = Postgres::new(table_name.into(), pool, schema, Constraints::default());
+    let writer: Arc<dyn TableProvider> = PostgresTableWriter::create(read_provider, postgres, None);
+    let ctx = SessionContext::new();
+    ctx.register_table("t", writer).expect("register");
+
+    let all = format!(r#"SELECT id FROM "{table_name}" WHERE wall IS NULL ORDER BY id"#);
+    let every_id: Vec<i32> = (0..48).collect();
+    assert_eq!(ids_in_postgres(port, &all).await, every_id);
+
+    // What the refusal prevents. `PostgreSQL` gives the rows that each statement names, and
+    // the same condition without the zone names other rows.
+    let seoul_midnight = ids_in_postgres(
+        port,
+        &format!(
+            r#"SELECT id FROM "{table_name}"
+               WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0 ORDER BY id"#
+        ),
+    )
+    .await;
+    assert_eq!(seoul_midnight, vec![15, 39]);
+    let utc_midnight = ids_in_postgres(
+        port,
+        &format!(r#"SELECT id FROM "{table_name}" WHERE extract(hour FROM ts) = 0 ORDER BY id"#),
+    )
+    .await;
+    assert_eq!(utc_midnight, vec![0, 24]);
+
+    for sql in [
+        "DELETE FROM t WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0",
+        "DELETE FROM t WHERE date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') = TIMESTAMP '2026-03-05 00:00:00'",
+        "DELETE FROM t WHERE date_trunc('day', ts AT TIME ZONE '+09:00') = TIMESTAMP '2026-03-05 00:00:00'",
+        "UPDATE t SET wall = TIMESTAMP '2000-01-01 00:00:00' WHERE date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') = TIMESTAMP '2026-03-05 00:00:00'",
+        "UPDATE t SET wall = ts AT TIME ZONE 'Asia/Seoul' WHERE id = 0",
+    ] {
+        let outcome = match ctx.sql(sql).await {
+            Ok(statement) => statement.collect().await,
+            Err(e) => Err(e),
+        };
+        let error = outcome.expect_err(sql).to_string();
+        println!("{sql}\n  fails with: {error}");
+        assert!(
+            error.contains("it converts a timestamp to the time zone '")
+                && error.contains("in an UPDATE or DELETE statement for PostgreSQL"),
+            "{sql}: {error}"
+        );
+        assert_eq!(ids_in_postgres(port, &all).await, every_id, "{sql}");
+    }
+
+    // The same day by its offset. The statement names instants, which need no zone.
+    let seoul_day = ids_in_postgres(
+        port,
+        &format!(
+            r#"SELECT id FROM "{table_name}"
+               WHERE date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') = TIMESTAMP '2026-03-05 00:00:00'
+               ORDER BY id"#
+        ),
+    )
+    .await;
+    assert_eq!(seoul_day, (15..39).collect::<Vec<i32>>());
+    let deleted = ctx
+        .sql(
+            "DELETE FROM t WHERE ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00' \
+             AND ts < TIMESTAMPTZ '2026-03-06T00:00:00+09:00'",
+        )
+        .await
+        .expect("plan the delete")
+        .collect()
+        .await
+        .expect("delete");
+    assert_eq!(
+        deleted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("UInt64Array")
+            .value(0),
+        24
+    );
+    let kept: Vec<i32> = (0..15).chain(39..48).collect();
+    assert_eq!(ids_in_postgres(port, &all).await, kept);
+}
+
 #[rstest]
 #[test_log::test(tokio::test)]
 async fn test_postgres_partitioned_table_query(container_manager: &Mutex<ContainerManager>) {

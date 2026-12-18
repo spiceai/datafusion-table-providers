@@ -11,6 +11,8 @@ use datafusion::{
     },
 };
 
+use crate::util::zoned_timestamps::is_utc;
+
 pub const SECONDS_IN_DAY: i32 = 86_400;
 
 #[derive(Debug, snafu::Snafu)]
@@ -20,6 +22,11 @@ pub enum Error {
 
     #[snafu(display("Engine {engine} not supported for expression {expr}"))]
     EngineNotSupportedForExpression { engine: String, expr: String },
+
+    #[snafu(display(
+        "Cannot write {expr} in an UPDATE or DELETE statement for PostgreSQL: it converts a timestamp to the time zone '{zone}', and the statement can carry no zone other than UTC. Compare the column with times that have a UTC offset instead, for example `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+    ))]
+    TimeZoneInWrite { expr: String, zone: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -824,6 +831,19 @@ fn handle_cast(
     expr: &Expr,
 ) -> Result<String> {
     match cast.field.data_type() {
+        // The casts below write no zone, and `PostgreSQL` reads a `timestamptz` in the zone of
+        // its session, which the pool keeps at UTC. `date_trunc`, `date_part` and a cast to a
+        // date or to a timestamp without a zone would then use the days and hours of UTC, and
+        // the statement would change the rows of another hour or day than the one asked for.
+        arrow::datatypes::DataType::Timestamp(_, Some(zone))
+            if matches!(engine, Some(Engine::Postgres)) && !is_utc(zone) =>
+        {
+            TimeZoneInWriteSnafu {
+                expr: format!("{expr}"),
+                zone: zone.to_string(),
+            }
+            .fail()
+        }
         arrow::datatypes::DataType::Timestamp(_, Some(_) | None) => match engine {
             Some(Engine::ODBC) => Ok(format!(
                 "CAST({} AS TIMESTAMP)",
@@ -1748,6 +1768,75 @@ mod tests {
                 "\"name\" LIKE '%x%'"
             );
         }
+    }
+
+    fn cast_to_zone(expr: Expr, zone: &str) -> Expr {
+        Expr::Cast(Cast::new(
+            Box::new(expr),
+            DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some(zone.into())),
+        ))
+    }
+
+    /// `ts AT TIME ZONE 'Asia/Seoul'` is a cast to a timestamp in that zone, and the SQL for
+    /// `PostgreSQL` has nowhere to carry it: `date_part('hour', CAST("ts" AS TIMESTAMPTZ))` is
+    /// the hour in the zone of the session, another hour than the one asked for.
+    #[test]
+    fn a_cast_to_a_named_zone_is_refused_for_postgres() {
+        use datafusion::prelude::lit;
+
+        let hour = || lit("hour");
+        let in_seoul = || cast_to_zone(col("ts"), "Asia/Seoul");
+        let date_part = |expr: Expr| {
+            Expr::ScalarFunction(ScalarFunction {
+                func: datafusion::functions::datetime::date_part(),
+                args: vec![hour(), expr],
+            })
+        };
+        for expr in [
+            in_seoul(),
+            date_part(in_seoul()).eq(lit(0)),
+            cast_to_timestamp(in_seoul()).lt(ts_lit()),
+            cast_to_zone(col("ts"), "+09:00").lt(ts_lit()),
+            col("id").eq(lit(1)).and(date_part(in_seoul()).eq(lit(0))),
+            col("id").in_list(vec![date_part(in_seoul())], false),
+        ] {
+            let err = to_sql_with_engine(&expr, Some(Engine::Postgres))
+                .expect_err("a cast to a named zone must be refused");
+            assert!(
+                matches!(&err, Error::TimeZoneInWrite { zone, .. } if zone == "Asia/Seoul" || zone == "+09:00"),
+                "{expr}: {err}"
+            );
+        }
+
+        let err = to_sql_with_engine(&date_part(in_seoul()).eq(lit(0)), Some(Engine::Postgres))
+            .expect_err("a cast to a named zone must be refused");
+        assert_eq!(
+            err.to_string(),
+            "Cannot write CAST(ts AS Timestamp(ns, \"Asia/Seoul\")) in an UPDATE or DELETE \
+             statement for PostgreSQL: it converts a timestamp to the time zone 'Asia/Seoul', \
+             and the statement can carry no zone other than UTC. Compare the column with times \
+             that have a UTC offset instead, for example \
+             `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+        );
+    }
+
+    /// UTC is the zone of the session, so a cast to it loses nothing, and a cast to a timestamp
+    /// without a zone names none.
+    #[test]
+    fn a_cast_to_utc_or_to_no_zone_is_written_for_postgres() {
+        for zone in ["UTC", "utc", "Z", "+00:00", "Etc/UTC"] {
+            assert_eq!(
+                to_sql_with_engine(&cast_to_zone(col("ts"), zone), Some(Engine::Postgres))
+                    .expect("a cast to UTC must render"),
+                "CAST(\"ts\" AS TIMESTAMPTZ)",
+                "{zone}"
+            );
+        }
+        assert_eq!(
+            to_sql_with_engine(&cast_to_timestamp(col("ts")), Some(Engine::Postgres))
+                .expect("a cast to no zone must render"),
+            "CAST(\"ts\" AS TIMESTAMPTZ)"
+        );
     }
 
     fn cast_to_timestamp(expr: Expr) -> Expr {
