@@ -280,6 +280,25 @@ async fn create_rows(pool: &PostgresConnectionPool, seed: u64, session_zone: &st
             rng.random_range(-2_208_988_800..4_102_444_800) * 1_000_000,
         ));
     }
+    // The last change of each zone after which its hours no longer start where they did, and
+    // the hours on both sides of it.
+    for name in ZONES {
+        let zone: arrow::array::timezone::Tz = name.parse().expect("zone");
+        let changes = datafusion_table_providers::util::zoned_timestamps::offset_changes(zone);
+        let moves_the_hours =
+            |change: &&datafusion_table_providers::util::zoned_timestamps::OffsetChange| {
+                change.before.rem_euclid(3_600) != change.after.rem_euclid(3_600)
+                    || (change.at + i64::from(change.after)).rem_euclid(3_600) != 0
+            };
+        if let Some(change) = changes.iter().rev().find(moves_the_hours) {
+            for seconds in [
+                -3_600, -1_800, -1, 0, 1, 1_799, 1_800, 3_599, 3_600, 3_601, 5_400, 7_200,
+            ] {
+                instants.push(Some((change.at + seconds) * 1_000_000));
+            }
+            instants.push(Some(change.at * 1_000_000 - 1));
+        }
+    }
     let count = instants.len();
     let conn = pool.connect_direct().await.expect("connect");
     conn.conn
@@ -461,6 +480,10 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         format!("SELECT id % 50 AS k, {d} AS d FROM (SELECT id, max(ts) AS ts FROM t GROUP BY id) s"),
         format!("SELECT id % 50 AS k, date_trunc('{unit}', max(ts) AT TIME ZONE '{zone}') AS d FROM t GROUP BY 1"),
         format!("SELECT id, date_trunc('{unit}', min(ts) OVER (PARTITION BY id % 50) AT TIME ZONE '{zone}') AS d FROM t"),
+        // an hour of each row, by itself and as the key of a rollup, and no row at all
+        format!("SELECT date_trunc('hour', {z}) AS h, min(ts), max(ts), count(*) FROM t GROUP BY 1"),
+        format!("SELECT id FROM t WHERE date_trunc('hour', {z}) = date_trunc('hour', {z2})"),
+        format!("SELECT date_trunc('hour', {z}) AS h, count(*) AS n FROM t WHERE ts >= TIMESTAMPTZ '2150-01-01T00:00:00Z' AND ts < TIMESTAMPTZ '2151-01-01T00:00:00Z' GROUP BY 1"),
     ]
     .into()
 }
