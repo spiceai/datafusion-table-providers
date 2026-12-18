@@ -302,6 +302,24 @@ pub enum PostgresError {
     ConversionError {
         source: crate::sql::arrow_sql_gen::postgres::Error,
     },
+
+    /// A value of the source that the type the query reads it as cannot hold. The reader's
+    /// message names the column and what to do, and it is no defect to report.
+    #[snafu(display("{source}"))]
+    ValueNotRepresentable {
+        source: crate::sql::arrow_sql_gen::postgres::Error,
+    },
+}
+
+impl PostgresError {
+    /// The error for rows that the reader could not turn into Arrow.
+    fn from_reader(source: crate::sql::arrow_sql_gen::postgres::Error) -> Self {
+        if source.is_about_a_value() {
+            Self::ValueNotRepresentable { source }
+        } else {
+            Self::ConversionError { source }
+        }
+    }
 }
 
 fn format_postgres_query_error(source: &bb8_postgres::tokio_postgres::Error) -> String {
@@ -458,7 +476,8 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
                 .into_iter()
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .context(QuerySnafu)?;
-            let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
+            let rec = rows_to_arrow(rows.as_slice(), &projected_schema)
+                .map_err(PostgresError::from_reader)?;
             Ok::<_, PostgresError>(rec)
         });
 
@@ -800,7 +819,7 @@ impl PostgresConnection {
 
         let rec =
             rows_to_arrow(rows.as_slice(), &None).map_err(|e| super::Error::UnableToGetSchema {
-                source: Box::new(PostgresError::ConversionError { source: e }),
+                source: Box::new(PostgresError::from_reader(e)),
             })?;
 
         Ok(rec.schema())

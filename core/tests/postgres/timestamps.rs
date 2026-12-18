@@ -154,10 +154,18 @@ async fn timestamps_read_as_the_server_has_them_or_fail() {
         .await
         .expect_err("an infinite timestamp")
         .to_string();
+    // The query fails with the reader's own words, which say what to do. Nothing follows them:
+    // the value is the source's, so there is no defect to report.
     assert!(
-        error.contains("Failed to read column 'at': the timestamptz infinity is outside"),
+        error.ends_with(
+            "Failed to read column 'at': the timestamptz infinity is outside \
+             1677-09-21 00:12:43.145225 to 2262-04-11 23:47:16.854775, the range of a \
+             nanosecond timestamp. Exclude the value with a filter, or read the column as \
+             text at the source."
+        ),
         "{error}"
     );
+    assert!(!error.contains("Report a bug"), "{error}");
     let batches = query("SELECT at FROM readings WHERE id <> 2 ORDER BY id")
         .await
         .expect("finite rows");

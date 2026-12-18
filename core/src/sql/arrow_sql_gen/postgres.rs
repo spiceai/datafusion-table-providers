@@ -135,6 +135,20 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Whether the error is about a value of the source that the type the query reads it as
+    /// cannot hold. Its message names the column and what to do about it.
+    #[must_use]
+    pub fn is_about_a_value(&self) -> bool {
+        matches!(
+            self,
+            Self::NumericValueTooLarge { .. }
+                | Self::NumericNotRepresentable { .. }
+                | Self::TimestampNotRepresentable { .. }
+        )
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 macro_rules! handle_primitive_type {
