@@ -11,7 +11,8 @@
 //! `'2026-12-05 12:00:00 AM +09:00'`. There is then nothing of `DataFusion`'s to send in its
 //! place, and the plan cannot tell `TIMESTAMPTZ '…'` from `TIMESTAMP '…'`, so a cast of such a
 //! constant to a `timestamp` or a `date` stays local, where it fails as it does on any other
-//! table. Only [`WITHOUT_A_ZONE`] is sent as written.
+//! table. Only [`WITHOUT_A_ZONE`] is sent as written. So is such text without a type, which
+//! is compared as written: `PostgreSQL` reads it as the type of the column beside it.
 //!
 //! A cast to whole seconds or milliseconds stays local: the unparser leaves out the precision.
 

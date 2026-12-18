@@ -2644,13 +2644,13 @@ mod tests {
         assert_eq!(steady("Asia/Kathmandu"), from("1985-12-31 19:15:00", 2_700));
         // One offset needs no lookup as it is.
         assert_eq!(steady("-03:30"), None);
-        // Half an hour of daylight saving time: not before the last change there is.
-        let lord_howe: Tz = "Australia/Lord_Howe".parse().expect("zone");
-        let last = offset_changes(lord_howe).last().expect("a change").at;
-        let since = ZoneFacts::of("Australia/Lord_Howe")
-            .and_then(|facts| facts.steady_hours?.since)
-            .expect("since");
-        assert!((last..last + 3_600).contains(&since), "{last} {since}");
+        // Half an hour of daylight saving time: not before the last change there is. The zone
+        // table ends in 2099, when the clocks last go forward on the first Sunday of October,
+        // 2099-10-04 at 02:00 in UTC+10:30.
+        assert_eq!(
+            steady("Australia/Lord_Howe"),
+            from("2099-10-03 16:00:00", 0)
+        );
 
         let change = |at, before, after| OffsetChange { at, before, after };
         let of = |changes: &[OffsetChange]| {

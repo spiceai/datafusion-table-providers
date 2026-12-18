@@ -559,6 +559,33 @@ mod tests {
             )
         );
 
+        // Text that `PostgreSQL` alone reads as a time, cast to a type it ignores the offset
+        // for. `DataFusion` has no time to send in its place.
+        let unread = Expr::Cast(Cast::new(
+            Box::new(lit("2026-03-05 12:00:00 AM +09:00")),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ));
+        assert_eq!(
+            written(&postgres, &[col("ts").lt(unread)]),
+            Err(
+                "External error: Cannot write ts < CAST(Utf8(\"2026-03-05 12:00:00 AM +09:00\") \
+                 AS Timestamp(ns)) in an UPDATE or DELETE statement for PostgreSQL: PostgreSQL \
+                 would read a time in it as another time, and the statement could change other \
+                 rows than the ones it names. Write each time as a typed constant with a UTC \
+                 offset, for example `TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+                    .to_string()
+            )
+        );
+        // Cast to the type of the column, the offset counts for `PostgreSQL` too.
+        let read_there = Expr::Cast(Cast::new(
+            Box::new(lit("2026-03-05 12:00:00 AM +09:00")),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        ));
+        assert_eq!(
+            written(&postgres, &[col("ts").lt(read_there)]),
+            Ok("\"ts\" < CAST('2026-03-05 12:00:00 AM +09:00' AS TIMESTAMPTZ)".to_string())
+        );
+
         // A server that is not known to be `PostgreSQL` gets no offsets, and no zone.
         let other = ZonedTimestamps::default();
         let error = written(&other, &[hour(seoul).eq(lit(0))]).expect_err("refused");
