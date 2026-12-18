@@ -1437,15 +1437,17 @@ async fn test_postgres_delete_from_empty_filters(container_manager: &Mutex<Conta
     let (writer, ctx) =
         setup_dml_test_table(port, "dml_delete_empty", &[(1, "a"), (2, "b"), (3, "c")]).await;
 
+    // No filter is `DELETE FROM t`, which removes every row, as it does for the `DuckDB` and
+    // `SQLite` writers.
     let plan = writer
         .delete_from(&ctx.state(), vec![])
         .await
         .expect("delete_from");
     let count = extract_dml_count(plan).await;
-    assert_eq!(count, 0);
+    assert_eq!(count, 3);
 
     let (ids, _) = query_dml_table(port, "dml_delete_empty").await;
-    assert_eq!(ids, vec![1, 2, 3]);
+    assert_eq!(ids, Vec::<i32>::new());
 }
 
 #[rstest]
