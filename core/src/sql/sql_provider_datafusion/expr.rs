@@ -24,9 +24,19 @@ pub enum Error {
     EngineNotSupportedForExpression { engine: String, expr: String },
 
     #[snafu(display(
-        "Cannot write {expr} in an UPDATE or DELETE statement for PostgreSQL: it converts a timestamp to the time zone '{zone}', and the statement can carry no zone other than UTC. Compare the column with times that have a UTC offset instead, for example `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+        "Cannot write {expr} in an UPDATE or DELETE statement for PostgreSQL: it converts a timestamp to the time zone '{zone}' in a way the statement cannot carry exactly. A WHERE clause can apply `extract`, `date_trunc` or a cast to a date to the converted timestamp, or compare the column with times that have a UTC offset, for example `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`. A SET value cannot convert a timestamp to a time zone other than UTC"
     ))]
     TimeZoneInWrite { expr: String, zone: String },
+
+    #[snafu(display(
+        "Cannot write {expr} in an UPDATE or DELETE statement for PostgreSQL: PostgreSQL would read a time in it as another time, and the statement could change other rows than the ones it names. Write each time as a typed constant with a UTC offset, for example `TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+    ))]
+    TimeInWriteFilter { expr: String },
+
+    #[snafu(display(
+        "Cannot write {expr} in an UPDATE or DELETE statement for PostgreSQL: next to a timestamp in a time zone, it holds a time with a part of a microsecond, which PostgreSQL rounds. Write the time to the microsecond, for example `TIMESTAMPTZ '2026-03-05T00:00:00.000001Z'`"
+    ))]
+    PartOfAMicrosecondInWrite { expr: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -1813,10 +1823,12 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Cannot write CAST(ts AS Timestamp(ns, \"Asia/Seoul\")) in an UPDATE or DELETE \
-             statement for PostgreSQL: it converts a timestamp to the time zone 'Asia/Seoul', \
-             and the statement can carry no zone other than UTC. Compare the column with times \
-             that have a UTC offset instead, for example \
-             `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`"
+             statement for PostgreSQL: it converts a timestamp to the time zone 'Asia/Seoul' in \
+             a way the statement cannot carry exactly. A WHERE clause can apply `extract`, \
+             `date_trunc` or a cast to a date to the converted timestamp, or compare the column \
+             with times that have a UTC offset, for example \
+             `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`. A SET value cannot convert a \
+             timestamp to a time zone other than UTC"
         );
     }
 

@@ -454,6 +454,19 @@ fn starts_a_unit(unit: &str, hour: NaiveDateTime) -> bool {
             }
 }
 
+/// What [`ZonedTimestamps::rewrite_write_filter`] makes of the filter of an `UPDATE` or a
+/// `DELETE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteFilter {
+    /// The engine reads every time in the filter as `DataFusion` does: it is written as it is.
+    Unchanged,
+    /// The filter in the form the engine answers as `DataFusion` would, which is the SQL of a
+    /// scan with the same filter.
+    Rewritten(Expr),
+    /// The filter has no such form.
+    Refused,
+}
+
 /// The timestamps in a named zone that an engine can answer exactly as `DataFusion` does.
 ///
 /// The default allows none, and keeps every expression that names a zone local.
@@ -503,6 +516,26 @@ impl ZonedTimestamps {
     /// the filter local. `schema` is that of the scanned table.
     #[must_use]
     pub fn rewrite_filter(&self, filter: &Expr, schema: &DFSchema) -> Option<Expr> {
+        self.filter_form(filter, schema).map(|(form, _)| form)
+    }
+
+    /// The form of the filter of an `UPDATE` or a `DELETE` that the engine answers as
+    /// `DataFusion` would. `schema` is that of the table the statement changes.
+    ///
+    /// A scan keeps a filter without such a form local. A statement that changes rows runs
+    /// nowhere else, so its writer has to refuse one.
+    #[must_use]
+    pub fn rewrite_write_filter(&self, filter: &Expr, schema: &DFSchema) -> WriteFilter {
+        match self.filter_form(filter, schema) {
+            Some((form, true)) => WriteFilter::Rewritten(form),
+            Some((_, false)) => WriteFilter::Unchanged,
+            None => WriteFilter::Refused,
+        }
+    }
+
+    /// [`Self::rewrite_filter`], and whether the form differs from the filter in more than
+    /// the qualifiers of its columns.
+    fn filter_form(&self, filter: &Expr, schema: &DFSchema) -> Option<(Expr, bool)> {
         // The optimizer offers a filter with the table's alias on its columns, which the
         // table does not know. A scan reads one table, so the name alone finds the column.
         let unqualified = unnormalize_col(filter.clone());
@@ -510,23 +543,24 @@ impl ZonedTimestamps {
         if applied.incomplete {
             return None;
         }
+        let offsets_applied = applied.result.transformed;
         let unqualified = applied.result.data;
         let zoned_column = schema
             .fields()
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
         if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
-            return Some(if applied.result.transformed {
-                unqualified
+            return Some(if offsets_applied {
+                (unqualified, true)
             } else {
-                filter.clone()
+                (filter.clone(), false)
             });
         }
         self.rewriter(schema, None)
             .rewrite(unqualified, Use::Key)
             .ok()
             .filter(|rewritten| rewritten.zone.is_none())
-            .map(|rewritten| rewritten.expr)
+            .map(|rewritten| (rewritten.expr, rewritten.changed || offsets_applied))
     }
 
     /// A rewriter for the expressions of `node`, or of a filter on a table, in `schema`.
@@ -734,6 +768,26 @@ pub(crate) fn is_utc(zone: &str) -> bool {
     ["utc", "z", "+00:00", "etc/utc"]
         .iter()
         .any(|name| zone.eq_ignore_ascii_case(name))
+}
+
+/// The first zone other than UTC that a cast or a constant of `expr` names.
+pub(crate) fn named_zone(expr: &Expr) -> Option<Arc<str>> {
+    let mut zone = None;
+    let _ = expr.apply(|node| {
+        zone = match node {
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
+                zone_of(field.data_type()).cloned()
+            }
+            Expr::Literal(value, _) => zone_of(&value.data_type()).cloned(),
+            _ => None,
+        };
+        Ok(if zone.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    zone
 }
 
 fn is_instant_type(data_type: &DataType) -> bool {

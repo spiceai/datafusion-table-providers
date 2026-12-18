@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
     common::TableReference,
-    common::{not_impl_err, Constraints, SchemaExt},
+    common::{
+        not_impl_err, tree_node::TreeNode, Constraints, DFSchema, DataFusionError, SchemaExt,
+    },
     datasource::{
         sink::{DataSink, DataSinkExec},
         TableProvider, TableType,
@@ -14,6 +16,8 @@ use datafusion::{
     execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{dml::InsertOp, Expr},
     physical_plan::{metrics::MetricsSet, DisplayAs, DisplayFormatType, ExecutionPlan},
+    scalar::ScalarValue,
+    sql::unparser::{dialect::PostgreSqlDialect, Unparser},
 };
 use futures::StreamExt;
 use snafu::prelude::*;
@@ -27,6 +31,7 @@ use crate::util::{
     },
     on_conflict::OnConflict,
     retriable_error::check_and_mark_retriable_error,
+    zoned_timestamps::{named_zone, WriteFilter, ZonedTimestamps},
 };
 
 use crate::postgres::Postgres;
@@ -57,6 +62,87 @@ impl PostgresTableWriter {
     pub fn postgres(&self) -> Arc<Postgres> {
         Arc::clone(&self.postgres)
     }
+
+    /// [`where_clause`] for this table and its server.
+    fn where_clause(&self, filters: &[Expr]) -> datafusion::error::Result<Option<String>> {
+        let zoned_timestamps = self.postgres.pool.zoned_timestamps();
+        where_clause(&zoned_timestamps, &self.schema(), filters)
+    }
+}
+
+/// The `WHERE` clause of an `UPDATE` or a `DELETE` with `filters` on a table with `schema`,
+/// or `None` without any filter.
+///
+/// A filter that names a time zone, or holds text for the server to read as a time, is
+/// written in the form a scan sends for it, which the server answers as `DataFusion` does in
+/// the pool's sessions. A scan keeps a filter without such a form local. The statement runs
+/// on the server alone, so it is refused instead: written as it is, it would change the rows
+/// of another hour or day than the one it names.
+fn where_clause(
+    zoned_timestamps: &ZonedTimestamps,
+    schema: &SchemaRef,
+    filters: &[Expr],
+) -> datafusion::error::Result<Option<String>> {
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    let schema = DFSchema::try_from(Arc::clone(schema))?;
+    let unparser = Unparser::new(&PostgreSqlDialect {});
+    let mut parts = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let part = match zoned_timestamps.rewrite_write_filter(filter, &schema) {
+            WriteFilter::Unchanged => {
+                filters_to_sql(std::slice::from_ref(filter), Some(Engine::Postgres))?
+            }
+            WriteFilter::Rewritten(form) => {
+                // `PostgreSQL` rounds a constant between two microseconds, which moves a bound
+                // onto the rows of the next one.
+                if holds_a_part_of_a_microsecond(&form) {
+                    return Err(refusal(expr::Error::PartOfAMicrosecondInWrite {
+                        expr: filter.to_string(),
+                    }));
+                }
+                unparser.expr_to_sql(&form)?.to_string()
+            }
+            WriteFilter::Refused => {
+                let expr = filter.to_string();
+                return Err(refusal(match named_zone(filter) {
+                    Some(zone) => expr::Error::TimeZoneInWrite {
+                        expr,
+                        zone: zone.to_string(),
+                    },
+                    None => expr::Error::TimeInWriteFilter { expr },
+                }));
+            }
+        };
+        parts.push(part);
+    }
+    Ok(Some(match parts.as_slice() {
+        [only] => only.clone(),
+        // `AND` binds tighter than `OR`, and a filter can be a disjunction.
+        _ => parts
+            .iter()
+            .map(|part| format!("({part})"))
+            .collect::<Vec<String>>()
+            .join(" AND "),
+    }))
+}
+
+fn refusal(error: expr::Error) -> DataFusionError {
+    DataFusionError::External(Box::new(error))
+}
+
+/// Whether a timestamp constant in `expr` is not a whole number of microseconds, which is
+/// all that `PostgreSQL` holds.
+fn holds_a_part_of_a_microsecond(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Literal(ScalarValue::TimestampNanosecond(Some(nanos), _), _)
+                if nanos % 1_000 != 0
+        ))
+    })
+    .unwrap_or(true)
 }
 
 #[async_trait]
@@ -121,11 +207,7 @@ impl TableProvider for PostgresTableWriter {
         _state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let sql_where = if filters.is_empty() {
-            None
-        } else {
-            Some(filters_to_sql(&filters, Some(Engine::Postgres))?)
-        };
+        let sql_where = self.where_clause(&filters)?;
         let table = self.postgres.table_reference().clone();
         let postgres = self.postgres();
 
@@ -155,11 +237,7 @@ impl TableProvider for PostgresTableWriter {
         let set_clause = assignments_to_sql(&assignments, Some(Engine::Postgres))?;
         let postgres = self.postgres();
 
-        let sql_where = if filters.is_empty() {
-            None
-        } else {
-            Some(filters_to_sql(&filters, Some(Engine::Postgres))?)
-        };
+        let sql_where = self.where_clause(&filters)?;
         let sql = update_statement(
             self.postgres.table_reference(),
             &set_clause,
@@ -364,5 +442,133 @@ impl std::fmt::Debug for PostgresDataSink {
 impl DisplayAs for PostgresDataSink {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> std::fmt::Result {
         write!(f, "PostgresDataSink")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::TimeUnit;
+    use datafusion::{
+        logical_expr::{expr::ScalarFunction, Cast},
+        prelude::{col, lit},
+    };
+
+    use super::*;
+
+    fn schema() -> SchemaRef {
+        let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("ts", utc, true),
+            Field::new("nts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("txt", DataType::Utf8, true),
+        ]))
+    }
+
+    /// `ts AT TIME ZONE '<zone>'`.
+    fn ts_in(zone: &str) -> Expr {
+        let zoned = DataType::Timestamp(TimeUnit::Nanosecond, Some(zone.into()));
+        Expr::Cast(Cast::new(Box::new(col("ts")), zoned))
+    }
+
+    /// `extract(hour FROM <time>)`.
+    fn hour(time: Expr) -> Expr {
+        Expr::ScalarFunction(ScalarFunction {
+            func: datafusion::functions::datetime::date_part(),
+            args: vec![lit("hour"), time],
+        })
+    }
+
+    fn written(zoned_timestamps: &ZonedTimestamps, filters: &[Expr]) -> Result<String, String> {
+        where_clause(zoned_timestamps, &schema(), filters)
+            .map(|clause| clause.expect("a clause"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The offsets of the zone go with the statement, as they do with a scan, and a filter
+    /// without a zone is written as it was. The time zone database has Kathmandu at +5:41:16
+    /// until 1920, at +5:30 until 1986, and at +5:45 since.
+    #[test]
+    fn a_filter_in_a_named_zone_is_written_with_the_offsets_of_the_zone() {
+        let postgres = ZonedTimestamps::postgres();
+        let local = "timezone(make_interval(0, 0, 0, 0, 0, 0, \
+                     (ARRAY[20476, 19800, 20700])[width_bucket(\"ts\", \
+                     '{-infinity,\"1919-12-31 18:18:44+00\",\"1985-12-31 18:30:00+00\"}')]), \"ts\")";
+        let midnight = hour(ts_in("Asia/Kathmandu")).eq(lit(0));
+        assert_eq!(
+            written(&postgres, std::slice::from_ref(&midnight)),
+            Ok(format!("(date_part('hour', {local}) = 0)"))
+        );
+        let first = col("id").eq(lit(1_i64));
+        assert_eq!(
+            written(&postgres, &[first.clone(), midnight.clone()]),
+            Ok(format!(
+                "(\"id\" = 1) AND ((date_part('hour', {local}) = 0))"
+            ))
+        );
+        assert_eq!(
+            written(&postgres, &[first.clone().or(midnight)]),
+            Ok(format!(
+                "((\"id\" = 1) OR (date_part('hour', {local}) = 0))"
+            ))
+        );
+        assert_eq!(written(&postgres, &[first]), Ok("\"id\" = 1".to_string()));
+        assert_eq!(
+            where_clause(&postgres, &schema(), &[]).expect("no filter"),
+            None
+        );
+    }
+
+    /// What has no exact form is refused, in words that say what to write instead.
+    #[test]
+    fn a_filter_without_an_exact_form_is_refused() {
+        let postgres = ZonedTimestamps::postgres();
+        let seoul = ts_in("Asia/Seoul");
+        let text = Expr::Cast(Cast::new(Box::new(seoul.clone()), DataType::Utf8));
+        assert_eq!(
+            written(&postgres, &[text.like(lit("2026-03-05%"))]),
+            Err(
+                "External error: Cannot write CAST(CAST(ts AS Timestamp(ns, \"Asia/Seoul\")) AS \
+                 Utf8) LIKE Utf8(\"2026-03-05%\") in an UPDATE or DELETE statement for \
+                 PostgreSQL: it converts a timestamp to the time zone 'Asia/Seoul' in a way the \
+                 statement cannot carry exactly. A WHERE clause can apply `extract`, \
+                 `date_trunc` or a cast to a date to the converted timestamp, or compare the \
+                 column with times that have a UTC offset, for example \
+                 `ts >= TIMESTAMPTZ '2026-03-05T00:00:00+09:00'`. A SET value cannot convert a \
+                 timestamp to a time zone other than UTC"
+                    .to_string()
+            )
+        );
+
+        // 2026-03-05 00:00:00.0000007 UTC.
+        let between =
+            ScalarValue::TimestampNanosecond(Some(1_772_668_800_000_000_700), Some("UTC".into()));
+        let rounded = hour(seoul.clone())
+            .eq(lit(0))
+            .or(col("ts").lt_eq(lit(between)));
+        assert_eq!(
+            written(&postgres, &[rounded]),
+            Err(
+                "External error: Cannot write date_part(Utf8(\"hour\"), CAST(ts AS \
+                 Timestamp(ns, \"Asia/Seoul\"))) = Int32(0) OR ts <= \
+                 TimestampNanosecond(1772668800000000700, Some(\"UTC\")) in an UPDATE or DELETE \
+                 statement for PostgreSQL: next to a timestamp in a time zone, it holds a time \
+                 with a part of a microsecond, which PostgreSQL rounds. Write the time to the \
+                 microsecond, for example `TIMESTAMPTZ '2026-03-05T00:00:00.000001Z'`"
+                    .to_string()
+            )
+        );
+
+        // A server that is not known to be `PostgreSQL` gets no offsets, and no zone.
+        let other = ZonedTimestamps::default();
+        let error = written(&other, &[hour(seoul).eq(lit(0))]).expect_err("refused");
+        assert!(
+            error.contains("it converts a timestamp to the time zone 'Asia/Seoul'"),
+            "{error}"
+        );
+        assert_eq!(
+            written(&other, &[col("id").eq(lit(1_i64))]),
+            Ok("\"id\" = 1".to_string())
+        );
     }
 }
