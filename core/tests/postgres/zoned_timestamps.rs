@@ -280,6 +280,32 @@ async fn create_rows(pool: &PostgresConnectionPool, seed: u64, session_zone: &st
             rng.random_range(-2_208_988_800..4_102_444_800) * 1_000_000,
         ));
     }
+    for _ in 0..40 {
+        // 2100 to 2199, past the end of the zone table `DataFusion` uses: `PostgreSQL` goes on
+        // changing the offset of a zone with daylight saving time there.
+        instants.push(Some(
+            rng.random_range(4_102_444_800..7_258_118_400) * 1_000_000,
+        ));
+    }
+    // The last change of each zone after which its hours no longer start where they did, and
+    // the hours on both sides of it.
+    for name in ZONES {
+        let zone: arrow::array::timezone::Tz = name.parse().expect("zone");
+        let changes = datafusion_table_providers::util::zoned_timestamps::offset_changes(zone);
+        let moves_the_hours =
+            |change: &&datafusion_table_providers::util::zoned_timestamps::OffsetChange| {
+                change.before.rem_euclid(3_600) != change.after.rem_euclid(3_600)
+                    || (change.at + i64::from(change.after)).rem_euclid(3_600) != 0
+            };
+        if let Some(change) = changes.iter().rev().find(moves_the_hours) {
+            for seconds in [
+                -3_600, -1_800, -1, 0, 1, 1_799, 1_800, 3_599, 3_600, 3_601, 5_400, 7_200,
+            ] {
+                instants.push(Some((change.at + seconds) * 1_000_000));
+            }
+            instants.push(Some(change.at * 1_000_000 - 1));
+        }
+    }
     let count = instants.len();
     let conn = pool.connect_direct().await.expect("connect");
     conn.conn
@@ -461,6 +487,10 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         format!("SELECT id % 50 AS k, {d} AS d FROM (SELECT id, max(ts) AS ts FROM t GROUP BY id) s"),
         format!("SELECT id % 50 AS k, date_trunc('{unit}', max(ts) AT TIME ZONE '{zone}') AS d FROM t GROUP BY 1"),
         format!("SELECT id, date_trunc('{unit}', min(ts) OVER (PARTITION BY id % 50) AT TIME ZONE '{zone}') AS d FROM t"),
+        // an hour of each row, by itself and as the key of a rollup, and no row at all
+        format!("SELECT date_trunc('hour', {z}) AS h, min(ts), max(ts), count(*) FROM t GROUP BY 1"),
+        format!("SELECT id FROM t WHERE date_trunc('hour', {z}) = date_trunc('hour', {z2})"),
+        format!("SELECT date_trunc('hour', {z}) AS h, count(*) AS n FROM t WHERE ts >= TIMESTAMPTZ '2250-01-01T00:00:00Z' AND ts < TIMESTAMPTZ '2251-01-01T00:00:00Z' GROUP BY 1"),
     ]
     .into()
 }
@@ -495,6 +525,28 @@ async fn zoned_timestamps_match_datafusion() {
     };
     let all = std::env::var("ZONED_TIMESTAMPS_ALL").is_ok();
     let seeds = list("ZONED_TIMESTAMPS_SEEDS").unwrap_or_else(|| vec![17_422, 17_423, 17_424]);
+
+    // The zone table `DataFusion` uses ends in 2099, and `PostgreSQL` goes on with daylight
+    // saving time: noon UTC on 2150-07-01 is 07:00 in New York for one and 08:00 for the other.
+    // So a row after 2099 differs wherever `PostgreSQL` is left to convert it.
+    let new_york: arrow::array::timezone::Tz = "America/New_York".parse().expect("zone");
+    let noon = chrono::DateTime::from_timestamp(5_695_963_200, 0).expect("time");
+    assert_eq!(
+        noon.with_timezone(&new_york).to_rfc3339(),
+        "2150-07-01T07:00:00-05:00"
+    );
+    let own = "SELECT (TIMESTAMPTZ '2150-07-01 12:00:00+00' AT TIME ZONE 'America/New_York')::text";
+    let own: String = pool(port)
+        .await
+        .connect_direct()
+        .await
+        .expect("connect")
+        .conn
+        .query_one(own, &[])
+        .await
+        .expect(own)
+        .get(0);
+    assert_eq!(own, "2150-07-01 08:00:00");
 
     let mut outcomes: BTreeMap<Outcome, usize> = BTreeMap::new();
     let mut by_shape: BTreeMap<usize, BTreeMap<Outcome, usize>> = BTreeMap::new();
@@ -660,9 +712,19 @@ async fn text_with_an_offset_matches_datafusion() {
             .await
             .expect("create");
         let tables = Tables::new(pool(port).await, "offsets").await;
-        let (pushed, split) = (Outcome::Pushed, Outcome::Split);
+        let (pushed, split, invalid) = (Outcome::Pushed, Outcome::Split, Outcome::Invalid);
         for (query, outcome) in [
             ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05T00:00:00.6+09:00'", pushed),
+            // `PostgreSQL` reads this text, which `DataFusion` does not, and would ignore the
+            // offset or the zone in it: rows 1 and 2 are on the other side of each bound then.
+            ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'", invalid),
+            (
+                "SELECT id FROM t \
+                 WHERE ts < CAST('2026-12-04 08:00:00 PST' AS TIMESTAMP WITH TIME ZONE)",
+                invalid,
+            ),
+            ("SELECT id FROM t WHERE nts < TIMESTAMP 'Dec 5 2026 00:00:00 +09:00'", invalid),
+            ("SELECT id FROM t WHERE CAST(ts AS DATE) = DATE 'Dec 5 2026'", invalid),
             ("SELECT id FROM t WHERE nts = '2026-12-05T00:00:00+09:00'", pushed),
             ("SELECT id FROM t WHERE nts = '2026-12-05T10:00:00+09:00'", pushed),
             ("SELECT id, CAST(txt AS TIMESTAMP) AS x, CAST(txt AS DATE) AS y FROM t", pushed),
@@ -713,6 +775,66 @@ async fn text_with_an_offset_matches_datafusion() {
             assert_eq!(checked.outcome, outcome, "{query}\n{}", checked.plan);
         }
 
+        // It fails as it does on the copy in memory, with the text that was not read.
+        let unread = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'";
+        let local = Tables::run(&tables.local, unread).await.expect_err(unread);
+        let federated = Tables::run(&tables.federated, unread)
+            .await
+            .expect_err(unread);
+        assert_eq!(federated, local, "{unread}");
+        assert!(local.contains("AM +09:00"), "{local}");
+        println!("{unread}\n  fails with: {}", federated.replace('\n', " "));
+
+        // `PostgreSQL` alone reads these too. The ones with a type hold no offset to ignore, and
+        // text without a type is read as the type of the column beside it: with its offset for
+        // a `timestamptz`, and without it for a `timestamp`. They are sent as written, so
+        // `PostgreSQL`'s own answer is the reference: the copy in memory fails on each.
+        let every = ["1", "2", "3", "4"];
+        for (condition, ids) in [
+            ("ts < TIMESTAMPTZ 'infinity'", &every[..]),
+            ("nts > TIMESTAMP '-infinity'", &every[..]),
+            ("CAST(ts AS DATE) < DATE 'infinity'", &every[..]),
+            ("ts < 'infinity'", &every[..]),
+            // 2026-12-04 15:00:00 UTC, which rows 1 and 2 are a part of a second after. Read
+            // without the offset it is nine hours later, and after them.
+            ("ts < '2026-12-05 12:00:00 AM +09:00'", &["4"][..]),
+            // 2026-12-04 16:00:00 UTC. Read without the zone it is before rows 1 and 2.
+            ("ts < '2026-12-04 08:00:00 PST'", &["1", "2", "4"][..]),
+            // 2026-12-05 00:00:00 for a `timestamp`, which is after row 1. With the offset it
+            // would be the time of row 1.
+            ("nts < '2026-12-05 12:00:00 AM +09:00'", &["1", "4"][..]),
+        ] {
+            let query = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+            let (actual, plan) = Tables::run(&tables.federated, &query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let own = format!("SELECT id FROM offsets WHERE {condition} ORDER BY id");
+            let expected: Vec<String> = writer
+                .connect_direct()
+                .await
+                .expect("connect")
+                .conn
+                .query(&own, &[])
+                .await
+                .expect(&own)
+                .iter()
+                .map(|row| row.get::<_, i64>(0).to_string())
+                .collect();
+            assert_eq!(expected, ids, "{own}");
+            assert_eq!(rows(&actual, true), expected, "{query}\n{plan}");
+            assert!(
+                plan.contains(" WHERE ") && !plan.contains("FilterExec"),
+                "{plan}"
+            );
+            // A plain scan is sent the filter only after `DataFusion` has read the text, so it
+            // fails there with the error of the copy in memory.
+            let local = Tables::run(&tables.local, &query).await.expect_err(&query);
+            let scanned = Tables::run(&tables.scanned, &query)
+                .await
+                .expect_err(&query);
+            assert_eq!(scanned, local, "{query}");
+        }
+
         let fields = ["id", "ts"].map(|name| {
             let data_type = match name {
                 "id" => DataType::Int64,
@@ -736,6 +858,293 @@ async fn text_with_an_offset_matches_datafusion() {
             assert!(
                 plan.contains("base_sql") && !plan.contains("Aggregate"),
                 "{plan}"
+            );
+        }
+    }
+    container.remove().await.expect("remove container");
+}
+
+/// The ids that `sql` gives in a transaction in `zone`, as a session of `PostgreSQL`'s own
+/// on a server in that zone has it. The pool's sessions are in UTC.
+async fn ids_in_postgres(pool: &PostgresConnectionPool, zone: &str, sql: &str) -> Vec<i64> {
+    let conn = pool.connect_direct().await.expect("connect");
+    let begin = format!("BEGIN; SET LOCAL timezone TO '{zone}'");
+    conn.conn.batch_execute(&begin).await.expect("begin");
+    let in_zone = conn
+        .conn
+        .query_one("SHOW timezone", &[])
+        .await
+        .expect("zone");
+    assert_eq!(in_zone.get::<_, String>(0), zone);
+    let rows = conn.conn.query(sql, &[]).await.expect(sql);
+    conn.conn.batch_execute("COMMIT").await.expect("commit");
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+/// The count that an `UPDATE` or a `DELETE` returns, or the error it fails with.
+async fn changed_rows(ctx: &SessionContext, statement: &str) -> Result<u64, String> {
+    let batches = ctx
+        .sql(statement)
+        .await
+        .map_err(|e| e.to_string())?
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt64Array>()
+        .expect("a count")
+        .value(0))
+}
+
+/// An `UPDATE` or a `DELETE` runs on the server alone, so its filter has to name there the rows
+/// it names in `DataFusion`. `PostgreSQL`'s own answer to the same condition, written for it by
+/// hand, is the reference, read in a session in the server's own zone.
+///
+/// The rows are the half hours of three days around 2026-03-08 and around 2026-11-01 in UTC,
+/// when the clocks of New York go forward and back. Seoul is nine hours ahead all year.
+#[tokio::test]
+async fn an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names() {
+    const ROWS: &str = "
+        DROP TABLE IF EXISTS dml_zone;
+        CREATE TABLE dml_zone (id bigint PRIMARY KEY, ts timestamptz, mark integer, wall timestamp);
+        INSERT INTO dml_zone
+        SELECT row_number() OVER (ORDER BY t), t, 0, NULL
+        FROM (SELECT first + make_interval(mins => 30 * n) AS t
+              FROM unnest(ARRAY[TIMESTAMPTZ '2026-03-07 00:00:00+00',
+                                TIMESTAMPTZ '2026-10-31 00:00:00+00']) AS first,
+                   generate_series(0, 143) AS n) AS s;
+        INSERT INTO dml_zone VALUES
+        (0, NULL, 0, NULL), (1000, '2026-03-07 00:30:00.000001+00', 0, NULL);";
+    let seoul = "ts AT TIME ZONE 'Asia/Seoul'";
+    let new_york = "ts AT TIME ZONE 'America/New_York'";
+    // The filter, the same condition for `PostgreSQL` where it is written another way, and the
+    // number of rows it names, counted by hand.
+    let cases: Vec<(String, Option<String>, usize)> = vec![
+        // 00:00 and 00:30 of six days.
+        (format!("extract(hour FROM {seoul}) = 0"), None, 12),
+        (
+            format!("date_trunc('hour', {seoul}) = TIMESTAMP '2026-03-08 09:00:00'"),
+            None,
+            2,
+        ),
+        (
+            format!("date_trunc('day', {seoul}) = TIMESTAMP '2026-03-08 00:00:00'"),
+            None,
+            48,
+        ),
+        // A day of 23 hours, and one of 25.
+        (
+            format!("date_trunc('day', {new_york}) = TIMESTAMP '2026-03-08 00:00:00'"),
+            None,
+            46,
+        ),
+        (
+            format!("date_trunc('day', {new_york}) = TIMESTAMP '2026-11-01 00:00:00'"),
+            None,
+            50,
+        ),
+        // The hour after the one that the clocks skip.
+        (
+            format!("date_trunc('hour', {new_york}) = TIMESTAMP '2026-03-08 03:00:00'"),
+            None,
+            2,
+        ),
+        // 01:00 and 01:30 of six days, twice on the day the clocks go back.
+        (format!("extract(hour FROM {new_york}) = 1"), None, 14),
+        (
+            format!("CAST({new_york} AS DATE) = DATE '2026-11-01'"),
+            None,
+            50,
+        ),
+        (
+            format!("id <= 144 AND extract(hour FROM {seoul}) = 0"),
+            None,
+            6,
+        ),
+        (
+            format!("id = 5 OR date_trunc('day', {seoul}) = TIMESTAMP '2026-11-01 00:00:00'"),
+            None,
+            49,
+        ),
+        // Not the row without a time.
+        (format!("NOT (extract(hour FROM {seoul}) < 23)"), None, 12),
+        // `PostgreSQL` reads the sign of such a zone the other way round.
+        (
+            "date_trunc('day', ts AT TIME ZONE '+09:00') = TIMESTAMP '2026-03-08 00:00:00'".into(),
+            Some(
+                "date_trunc('day', ts AT TIME ZONE INTERVAL '09:00') \
+                 = TIMESTAMP '2026-03-08 00:00:00'"
+                    .into(),
+            ),
+            48,
+        ),
+        // Instants need no zone: the day in Seoul by its offset.
+        (
+            "ts >= TIMESTAMPTZ '2026-03-08T00:00:00+09:00' \
+             AND ts < TIMESTAMPTZ '2026-03-09T00:00:00+09:00'"
+                .into(),
+            None,
+            48,
+        ),
+        // No zone, and a bound between two microseconds, which `PostgreSQL` cannot hold. Row
+        // 1000 is one microsecond after row 2.
+        (
+            "ts <= TIMESTAMPTZ '2026-03-07T00:30:00.0000007Z'".into(),
+            Some("ts <= TIMESTAMPTZ '2026-03-07 00:30:00+00'".into()),
+            2,
+        ),
+    ];
+    // What has no exact form for the server, and what the error says.
+    let zone = "it converts a timestamp to the time zone 'Asia/Seoul' in a way the statement \
+                cannot carry exactly";
+    let refused = [
+        (
+            format!("DELETE FROM t WHERE to_char({seoul}, '%H') = '00'"),
+            zone,
+        ),
+        (
+            format!("UPDATE t SET mark = 1 WHERE to_char({seoul}, '%H') = '00'"),
+            zone,
+        ),
+        // Rounded to the microsecond, the bound would take row 1000 as well.
+        (
+            format!(
+                "DELETE FROM t WHERE extract(hour FROM {seoul}) = 0 \
+                 OR ts <= TIMESTAMPTZ '2026-03-07T00:30:00.0000007Z'"
+            ),
+            "it holds a time with a part of a microsecond, which PostgreSQL rounds",
+        ),
+        (format!("UPDATE t SET wall = {seoul} WHERE id = 1"), zone),
+    ];
+
+    // Text that `PostgreSQL` alone reads as a time. `DataFusion` fails the statement before
+    // it is written, and names the text.
+    let unread = [
+        (
+            "DELETE FROM t WHERE ts < '2026-03-08 12:00:00 AM +09:00'",
+            "AM +09:00",
+        ),
+        (
+            "UPDATE t SET mark = 1 WHERE ts < TIMESTAMPTZ '2026-03-08 08:00:00 PST'",
+            "PST",
+        ),
+        (
+            "DELETE FROM t WHERE ts < TIMESTAMPTZ 'infinity'",
+            "infinity",
+        ),
+        ("UPDATE t SET mark = 1 WHERE ts < 'infinity'", "infinity"),
+    ];
+
+    let port = crate::get_random_port();
+    let container = common::start_postgres_docker_container("postgres:18", port, None)
+        .await
+        .expect("container");
+    for session_zone in ["Asia/Seoul", "UTC"] {
+        let direct = pool(port).await;
+        direct
+            .connect_direct()
+            .await
+            .expect("connect")
+            .conn
+            .batch_execute(&format!(
+                "ALTER ROLE postgres SET timezone = '{session_zone}'; {ROWS}"
+            ))
+            .await
+            .expect("create");
+        let direct = pool(port).await;
+        // What a session gets that asks for no zone. The pool's own ask for UTC.
+        let default = "SELECT unnest(rolconfig) FROM pg_roles WHERE rolname = current_user";
+        let default: String = direct
+            .connect_direct()
+            .await
+            .expect("connect")
+            .conn
+            .query_one(default, &[])
+            .await
+            .expect("the zone of the role")
+            .get(0);
+        assert_eq!(default, format!("TimeZone={session_zone}"));
+        let writer = PostgresTableFactory::new(Arc::new(pool(port).await))
+            .read_write_table_provider("dml_zone".into())
+            .await
+            .expect("writer");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", writer).expect("register");
+        let every_id =
+            ids_in_postgres(&direct, session_zone, "SELECT id FROM dml_zone ORDER BY id").await;
+        assert_eq!(every_id.len(), 290);
+        let untouched = "SELECT id FROM dml_zone WHERE mark = 0 AND wall IS NULL ORDER BY id";
+
+        for (filter, own, count) in &cases {
+            let own = own.as_ref().unwrap_or(filter);
+            let named = format!("SELECT id FROM dml_zone WHERE {own} ORDER BY id");
+            let expected = ids_in_postgres(&direct, session_zone, &named).await;
+            assert_eq!(expected.len(), *count, "{named}");
+
+            let update = format!("UPDATE t SET mark = 1 WHERE {filter}");
+            let changed = changed_rows(&ctx, &update).await;
+            let marked = "SELECT id FROM dml_zone WHERE mark = 1 ORDER BY id";
+            let marked = ids_in_postgres(&direct, session_zone, marked).await;
+            assert_eq!(
+                (changed, &marked),
+                (Ok(expected.len() as u64), &expected),
+                "sessions in {session_zone}: {update}"
+            );
+
+            let delete = format!("DELETE FROM t WHERE {filter}");
+            let changed = changed_rows(&ctx, &delete).await;
+            let kept: Vec<i64> = every_id
+                .iter()
+                .copied()
+                .filter(|id| !expected.contains(id))
+                .collect();
+            let left =
+                ids_in_postgres(&direct, session_zone, "SELECT id FROM dml_zone ORDER BY id").await;
+            assert_eq!(
+                (changed, &left),
+                (Ok(expected.len() as u64), &kept),
+                "sessions in {session_zone}: {delete}"
+            );
+            println!("sessions in {session_zone}: {count} rows for {filter}");
+
+            let conn = direct.connect_direct().await.expect("connect");
+            conn.conn.batch_execute(ROWS).await.expect("rows");
+        }
+
+        for (statement, reason) in &refused {
+            let error = changed_rows(&ctx, statement).await.expect_err(statement);
+            println!(
+                "sessions in {session_zone}: {statement}\n  fails with: {}",
+                error.replace('\n', " ")
+            );
+            assert!(
+                error.contains(reason)
+                    && error.contains("in an UPDATE or DELETE statement for PostgreSQL"),
+                "{statement}: {error}"
+            );
+            assert_eq!(
+                ids_in_postgres(&direct, session_zone, untouched).await,
+                every_id,
+                "{statement}"
+            );
+        }
+
+        for (statement, text) in &unread {
+            let error = changed_rows(&ctx, statement).await.expect_err(statement);
+            println!(
+                "sessions in {session_zone}: {statement}\n  fails with: {}",
+                error.replace('\n', " ")
+            );
+            assert!(
+                error.contains("Parser error") && error.contains(text),
+                "{statement}: {error}"
+            );
+            assert_eq!(
+                ids_in_postgres(&direct, session_zone, untouched).await,
+                every_id,
+                "{statement}"
             );
         }
     }

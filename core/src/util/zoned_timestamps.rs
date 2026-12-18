@@ -191,6 +191,41 @@ struct ZoneFacts {
     /// then on. Both are the text of a `PostgreSQL` array.
     since: String,
     since_local: String,
+    /// `None` for a zone with one offset, whose hours need no lookup.
+    steady_hours: Option<SteadyHours>,
+}
+
+/// The time from which the hours of a zone start when those of one fixed offset do, so that an
+/// instant there is truncated to its hour without a lookup of the zone's offset.
+///
+/// From `since` on, every offset of the zone differs from `offset` by whole hours, and every
+/// change of offset is at the start of an hour. The hour of an instant then starts at the same
+/// instant in the zone and at `offset`, and no change lies between the two, so the start has
+/// the instant's own offset: it is the start `DataFusion` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SteadyHours {
+    /// In seconds since the epoch, the start of an hour. `None` if it holds for every instant.
+    since: Option<i64>,
+    /// In seconds, less than an hour.
+    offset: i32,
+}
+
+impl SteadyHours {
+    fn of(changes: &[OffsetChange]) -> Option<Self> {
+        const HOUR: i64 = 3_600;
+        let offset = changes.last()?.after.rem_euclid(3_600);
+        let unlike = changes.iter().rev().find(|change| {
+            change.before.rem_euclid(3_600) != offset
+                || change.after.rem_euclid(3_600) != offset
+                || (change.at + i64::from(offset)).rem_euclid(HOUR) != 0
+        });
+        Some(Self {
+            // The first hour that starts with the newest offset that is unlike the rest.
+            since: unlike
+                .map(|change| change.at + (-(change.at + i64::from(offset))).rem_euclid(HOUR)),
+            offset,
+        })
+    }
 }
 
 impl ZoneFacts {
@@ -232,6 +267,7 @@ impl ZoneFacts {
             offsets,
             since: since(false),
             since_local: since(true),
+            steady_hours: SteadyHours::of(changes),
         };
         // The lookup of a local time needs them in order.
         let in_order = changes.windows(2).all(|pair| {
@@ -454,6 +490,19 @@ fn starts_a_unit(unit: &str, hour: NaiveDateTime) -> bool {
             }
 }
 
+/// What [`ZonedTimestamps::rewrite_write_filter`] makes of the filter of an `UPDATE` or a
+/// `DELETE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteFilter {
+    /// The engine reads every time in the filter as `DataFusion` does: it is written as it is.
+    Unchanged,
+    /// The filter in the form the engine answers as `DataFusion` would, which is the SQL of a
+    /// scan with the same filter.
+    Rewritten(Expr),
+    /// The filter has no such form.
+    Refused,
+}
+
 /// The timestamps in a named zone that an engine can answer exactly as `DataFusion` does.
 ///
 /// The default allows none, and keeps every expression that names a zone local.
@@ -503,6 +552,26 @@ impl ZonedTimestamps {
     /// the filter local. `schema` is that of the scanned table.
     #[must_use]
     pub fn rewrite_filter(&self, filter: &Expr, schema: &DFSchema) -> Option<Expr> {
+        self.filter_form(filter, schema).map(|(form, _)| form)
+    }
+
+    /// The form of the filter of an `UPDATE` or a `DELETE` that the engine answers as
+    /// `DataFusion` would. `schema` is that of the table the statement changes.
+    ///
+    /// A scan keeps a filter without such a form local. A statement that changes rows runs
+    /// nowhere else, so its writer has to refuse one.
+    #[must_use]
+    pub fn rewrite_write_filter(&self, filter: &Expr, schema: &DFSchema) -> WriteFilter {
+        match self.filter_form(filter, schema) {
+            Some((form, true)) => WriteFilter::Rewritten(form),
+            Some((_, false)) => WriteFilter::Unchanged,
+            None => WriteFilter::Refused,
+        }
+    }
+
+    /// [`Self::rewrite_filter`], and whether the form differs from the filter in more than
+    /// the qualifiers of its columns.
+    fn filter_form(&self, filter: &Expr, schema: &DFSchema) -> Option<(Expr, bool)> {
         // The optimizer offers a filter with the table's alias on its columns, which the
         // table does not know. A scan reads one table, so the name alone finds the column.
         let unqualified = unnormalize_col(filter.clone());
@@ -510,23 +579,24 @@ impl ZonedTimestamps {
         if applied.incomplete {
             return None;
         }
+        let offsets_applied = applied.result.transformed;
         let unqualified = applied.result.data;
         let zoned_column = schema
             .fields()
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
-        if !zoned_column && !mentions_a_zone_itself(&unqualified, schema).ok()? {
-            return Some(if applied.result.transformed {
-                unqualified
+        if !zoned_column && !mentions_a_zone_itself(&unqualified, &|| schema).ok()? {
+            return Some(if offsets_applied {
+                (unqualified, true)
             } else {
-                filter.clone()
+                (filter.clone(), false)
             });
         }
         self.rewriter(schema, None)
             .rewrite(unqualified, Use::Key)
             .ok()
             .filter(|rewritten| rewritten.zone.is_none())
-            .map(|rewritten| rewritten.expr)
+            .map(|rewritten| (rewritten.expr, rewritten.changed || offsets_applied))
     }
 
     /// A rewriter for the expressions of `node`, or of a filter on a table, in `schema`.
@@ -729,10 +799,31 @@ fn zone_of(data_type: &DataType) -> Option<&Arc<str>> {
     }
 }
 
-fn is_utc(zone: &str) -> bool {
+/// Whether a zone name is one of the names of UTC that the Arrow types here carry.
+pub(crate) fn is_utc(zone: &str) -> bool {
     ["utc", "z", "+00:00", "etc/utc"]
         .iter()
         .any(|name| zone.eq_ignore_ascii_case(name))
+}
+
+/// The first zone other than UTC that a cast or a constant of `expr` names.
+pub(crate) fn named_zone(expr: &Expr) -> Option<Arc<str>> {
+    let mut zone = None;
+    let _ = expr.apply(|node| {
+        zone = match node {
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
+                zone_of(field.data_type()).cloned()
+            }
+            Expr::Literal(value, _) => zone_of(&value.data_type()).cloned(),
+            _ => None,
+        };
+        Ok(if zone.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    zone
 }
 
 fn is_instant_type(data_type: &DataType) -> bool {
@@ -750,7 +841,13 @@ fn mentions_a_zone(plan: &LogicalPlan) -> Result<bool> {
             .iter()
             .any(|field| holds_a_zone(field.data_type()));
         if !found {
-            let scope = expression_scope(node).unwrap_or_else(|| Arc::new(DFSchema::empty()));
+            // Only the type of a function is looked up in the columns the node reads.
+            let scope = OnceCell::new();
+            let scope = || -> &DFSchema {
+                scope.get_or_init(|| {
+                    expression_scope(node).unwrap_or_else(|| Arc::new(DFSchema::empty()))
+                })
+            };
             node.apply_expressions(|expr| {
                 found = mentions_a_zone_itself(expr, &scope)?;
                 Ok(if found {
@@ -771,7 +868,7 @@ fn mentions_a_zone(plan: &LogicalPlan) -> Result<bool> {
 
 /// Whether `expr` makes a timestamp in a zone other than UTC out of the columns of `schema`.
 /// A column of such a type is found in the schema it comes from.
-fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+fn mentions_a_zone_itself<'a>(expr: &Expr, schema: &dyn Fn() -> &'a DFSchema) -> Result<bool> {
     expr.exists(|node| {
         Ok(match node {
             Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
@@ -790,7 +887,7 @@ fn mentions_a_zone_itself(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             Expr::ScalarFunction(function) => {
                 is_marker(function) && !replaces_text(function)
                     || node
-                        .get_type(schema)
+                        .get_type(schema())
                         .map_or(true, |data_type| holds_a_zone(&data_type))
             }
             _ => false,
@@ -1150,15 +1247,48 @@ impl Rewriter<'_> {
                     .position(|known| *known == unit)
                     .ok_or(Refused)?;
                 let start = Expr::ScalarFunction(ScalarFunction::new_udf(
-                    func,
-                    vec![unit_arg, local_time(&facts, value_name, value.clone())],
+                    Arc::clone(&func),
+                    vec![
+                        unit_arg.clone(),
+                        local_time(&facts, value_name.clone(), value.clone()),
+                    ],
                 ));
                 let second = |name| instant_of(&facts, &zone, name, start.clone());
-                let expr = match facts.starts[unit] {
-                    Starts::Single => second(name),
+                // Where the zone's hours are those of one offset, the start needs no lookup.
+                let steady = facts
+                    .steady_hours
+                    .filter(|_| LOCAL_UNITS[unit] == "hour")
+                    .and_then(|steady| {
+                        let offset = || interval(int(steady.offset));
+                        let local = marker(
+                            TIMEZONE,
+                            None,
+                            value_name.clone(),
+                            vec![offset(), value.clone()],
+                        );
+                        let start = Expr::ScalarFunction(ScalarFunction::new_udf(
+                            Arc::clone(&func),
+                            vec![unit_arg.clone(), local],
+                        ));
+                        let start = marker(
+                            TIMEZONE,
+                            Some(Arc::clone(&zone)),
+                            name.clone(),
+                            vec![offset(), start],
+                        );
+                        match steady.since {
+                            Some(since) => Some((Some(is_from(&zone, &value, since)?), start)),
+                            None => Some((None, start)),
+                        }
+                    });
+                let mut starts = vec![];
+                let otherwise = match (facts.starts[unit], &steady) {
+                    (Starts::Unlike, _) => return Err(Refused),
+                    (_, Some((None, _))) => None,
+                    (Starts::Single, _) => Some(second(name.clone())),
                     // The start that has the value's own offset, if one has, or else the
                     // second one.
-                    Starts::Repeated => {
+                    (Starts::Repeated, _) => {
                         let offset = facts.offset_at(value, &facts.since);
                         let first = marker(
                             TIMEZONE,
@@ -1171,14 +1301,24 @@ impl Rewriter<'_> {
                             Operator::Eq,
                             offset,
                         );
-                        let start = Expr::Case(Case::new(
-                            None,
-                            vec![(Box::new(has_own_offset), Box::new(first))],
-                            Some(Box::new(second(name.clone()))),
-                        ));
-                        same_instant(&zone, name, start)
+                        starts.push((Box::new(has_own_offset), Box::new(first)));
+                        Some(second(name.clone()))
                     }
-                    Starts::Unlike => return Err(Refused),
+                };
+                let expr = match (steady, otherwise) {
+                    (Some((None, steady)), _) => steady,
+                    (steady, Some(otherwise)) => {
+                        if let Some((Some(is_steady), steady)) = steady {
+                            starts.insert(0, (Box::new(is_steady), Box::new(steady)));
+                        }
+                        if starts.is_empty() {
+                            otherwise
+                        } else {
+                            let start = Case::new(None, starts, Some(Box::new(otherwise)));
+                            same_instant(&zone, name, Expr::Case(start))
+                        }
+                    }
+                    (_, None) => return Err(Refused),
                 };
                 let expr = self.repeatable(expr)?;
                 Ok(Rewritten {
@@ -1619,6 +1759,15 @@ fn utc_instant(value: &ScalarValue) -> std::result::Result<Expr, Refused> {
     }
 }
 
+/// `instant >= since`, with `since` in seconds since the epoch. The engine has both as a
+/// `timestamptz`, whatever the zone of its session.
+fn is_from(zone: &Arc<str>, instant: &Expr, since: i64) -> Option<Expr> {
+    let nanos = since.checked_mul(1_000_000_000)?;
+    let since = ScalarValue::TimestampNanosecond(Some(nanos), None);
+    let since = constant_instant(zone, String::new(), Expr::Literal(since, None));
+    Some(binary_expr(instant.clone(), Operator::GtEq, since))
+}
+
 fn is_logical(op: Operator) -> bool {
     matches!(op, Operator::And | Operator::Or)
 }
@@ -1998,6 +2147,61 @@ mod tests {
         }
     }
 
+    /// From the last offset of a zone that is unlike the rest, an hour starts where the hour of
+    /// one fixed offset does, and the SQL looks no offset up there. Before it, the start is
+    /// found as for any other unit.
+    #[tokio::test]
+    async fn an_hour_is_sent_without_a_lookup_where_the_hours_are_steady() {
+        let zones = ZonedTimestamps::postgres();
+        let start = r#"date_trunc('hour', timezone(seconds(offset("t"."ts")), "t"."ts"))"#;
+        let first = format!(r#"timezone(seconds(offset("t"."ts")), {start})"#);
+        let second = format!("timezone(seconds(local_offset({start})), {start})");
+        let steady = |since: &str, offset: i32| {
+            format!(
+                r#"WHEN ("t"."ts" >= timezone('UTC', CAST('{since}' AS TIMESTAMP))) THEN timezone(seconds({offset}), date_trunc('hour', timezone(seconds({offset}), "t"."ts")))"#
+            )
+        };
+        for (zone, expected) in [
+            // +5:45 since 1986, and no hour of it has happened twice.
+            (
+                "Asia/Kathmandu",
+                format!(
+                    "coalesce(CASE {} ELSE {second} END)",
+                    steady("1985-12-31 19:15:00", 2_700)
+                ),
+            ),
+            // Whole hours since 1961. Daylight saving time ended in 1987 and in 1988.
+            (
+                "Asia/Seoul",
+                format!(
+                    r#"coalesce(CASE {} WHEN (offset({first}) = offset("t"."ts")) THEN {first} ELSE {second} END)"#,
+                    steady("1961-08-09 16:00:00", 0)
+                ),
+            ),
+            // One offset.
+            (
+                "-03:30",
+                r#"timezone(seconds(-12600), date_trunc('hour', timezone(seconds(-12600), "t"."ts")))"#
+                    .to_string(),
+            ),
+        ] {
+            let sql = format!("SELECT date_trunc('hour', ts AT TIME ZONE '{zone}') AS h FROM t");
+            let sent = sent(&zones, &sql).await.expect(&sql);
+            assert_eq!(
+                brief(&sent),
+                format!(r#"SELECT {expected} AS "h" FROM "t""#),
+                "{zone}"
+            );
+        }
+        // The days of a zone start at another instant with each of its offsets.
+        let day = "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d FROM t";
+        let day = sent(&zones, day).await.expect(day);
+        assert!(
+            !day.contains("CASE") && !day.contains("1961-08-09 16:00:00"),
+            "{day}"
+        );
+    }
+
     #[tokio::test]
     async fn a_bound_is_the_instant_datafusion_compares_with() {
         let zones = ZonedTimestamps::postgres();
@@ -2125,6 +2329,58 @@ mod tests {
                 None,
                 "{sql}"
             );
+        }
+    }
+
+    /// `PostgreSQL` reads more text as a time than `DataFusion` does, and ignores an offset or a
+    /// zone in it where it reads a `timestamp` or a `date`. The plan holds `TIMESTAMPTZ '…'` as
+    /// a `timestamp` too, so nothing says which of the two a query asks for. A cast of such a
+    /// constant stays local, where `DataFusion` rejects the text.
+    #[tokio::test]
+    async fn a_constant_that_only_postgres_reads_is_not_cast_there() {
+        for constant in [
+            "TIMESTAMPTZ '2026-12-05 12:00:00 AM +09:00'",
+            "TIMESTAMP '2026-12-05 12:00:00 AM +09:00'",
+            "CAST('2026-12-05 00:00:00 PST' AS TIMESTAMP WITH TIME ZONE)",
+            "TIMESTAMPTZ 'Dec 5 2026 00:00:00 +09:00'",
+            "TIMESTAMPTZ '20261205T000000+0900'",
+            "TRY_CAST('2026-12-05 12:00:00 AM +09:00' AS TIMESTAMP)",
+            "DATE '2026-12-05 12:00:00 AM +09:00'",
+            // Nothing says that these hold no offset.
+            "TIMESTAMP 'Dec 5 2026 00:00:00'",
+            "TIMESTAMP 'today'",
+            "DATE 'Dec 5 2026'",
+        ] {
+            for sql in [
+                format!("SELECT id FROM t WHERE ts < {constant}"),
+                format!("SELECT id FROM t WHERE nts < {constant}"),
+                format!("SELECT {constant} AS x FROM t"),
+                format!("SELECT count(CASE WHEN nts < {constant} THEN 1 END) AS n FROM t"),
+                format!("SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE nts < {constant})"),
+            ] {
+                for zones in [ZonedTimestamps::postgres(), ZonedTimestamps::default()] {
+                    assert!(!zones.supports_plan(&plan(&sql).await), "{sql}");
+                    assert_eq!(sent(&zones, &sql).await, None, "{sql}");
+                }
+            }
+        }
+        // These hold no offset, and `DataFusion` reads the last two itself.
+        for (constant, sent_as) in [
+            ("TIMESTAMPTZ 'infinity'", "CAST('infinity' AS TIMESTAMP)"),
+            ("TIMESTAMP '-infinity'", "CAST('-infinity' AS TIMESTAMP)"),
+            ("TIMESTAMP ' Infinity'", "CAST(' Infinity' AS TIMESTAMP)"),
+            ("DATE 'infinity'", "CAST('infinity' AS DATE)"),
+            (
+                "TIMESTAMP '2026-12-05 00:00:00'",
+                "CAST('2026-12-05 00:00:00' AS TIMESTAMP)",
+            ),
+            ("CAST(NULL AS TIMESTAMP)", "CAST(NULL AS TIMESTAMP)"),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE nts < {constant}");
+            for zones in [ZonedTimestamps::postgres(), ZonedTimestamps::default()] {
+                let sent = sent(&zones, &sql).await.expect(&sql);
+                assert!(sent.contains(sent_as), "{sql}\n{sent}");
+            }
         }
     }
 
@@ -2373,6 +2629,65 @@ mod tests {
         }
     }
 
+    /// The time zone database: Seoul kept +8:30 until 1961-08-10 00:00, which is 15:30 UTC of
+    /// the day before. New York kept local mean time until 17:00 UTC on 1883-11-18. Madras
+    /// time, +5:21:10, ended in Kolkata with 1905, at 18:38:50 UTC, for +5:30. Kathmandu went
+    /// from +5:30 to +5:45 with 1985, at 18:30 UTC.
+    #[test]
+    fn the_hours_of_a_zone_are_steady_from_its_last_offset_that_is_unlike_the_rest() {
+        let steady = |zone: &str| {
+            let steady = ZoneFacts::of(zone).expect(zone).steady_hours?;
+            let since = steady.since.map(|since| {
+                let since = chrono::DateTime::from_timestamp(since, 0).expect("time");
+                since.format("%Y-%m-%d %H:%M:%S").to_string()
+            });
+            Some((since, steady.offset))
+        };
+        let from = |since: &str, offset| Some((Some(since.to_string()), offset));
+        assert_eq!(steady("Asia/Seoul"), from("1961-08-09 16:00:00", 0));
+        assert_eq!(steady("America/New_York"), from("1883-11-18 17:00:00", 0));
+        assert_eq!(steady("Asia/Kolkata"), from("1905-12-31 19:30:00", 1_800));
+        assert_eq!(steady("Asia/Kathmandu"), from("1985-12-31 19:15:00", 2_700));
+        // One offset needs no lookup as it is.
+        assert_eq!(steady("-03:30"), None);
+        // Half an hour of daylight saving time: not before the last change there is. The zone
+        // table ends in 2099, when the clocks last go forward on the first Sunday of October,
+        // 2099-10-04 at 02:00 in UTC+10:30.
+        assert_eq!(
+            steady("Australia/Lord_Howe"),
+            from("2099-10-03 16:00:00", 0)
+        );
+
+        let change = |at, before, after| OffsetChange { at, before, after };
+        let of = |changes: &[OffsetChange]| {
+            SteadyHours::of(changes).map(|steady| (steady.since, steady.offset))
+        };
+        assert_eq!(of(&[]), None);
+        // Whole hours all along, changed on the hour.
+        assert_eq!(of(&[change(36_000, 3_600, 7_200)]), Some((None, 0)));
+        assert_eq!(of(&[change(1_800, 1_800, 5_400)]), Some((None, 1_800)));
+        // An offset with minutes before, up to the next hour that starts.
+        let later = change(72_000, 3_600, 7_200);
+        assert_eq!(
+            of(&[change(1_000, 1_234, 3_600), later]),
+            Some((Some(3_600), 0))
+        );
+        assert_eq!(
+            of(&[change(7_200, 100, 3_600), later]),
+            Some((Some(7_200), 0))
+        );
+        // A change a minute after the hour.
+        assert_eq!(of(&[change(60, 0, 3_600), later]), Some((Some(3_600), 0)));
+        assert_eq!(
+            of(&[later, change(90_060, 7_200, 3_600)]),
+            Some((Some(93_600), 0))
+        );
+        // Hours that start at a quarter past, in UTC.
+        assert_eq!(of(&[change(100, 0, 2_700)]), Some((Some(900), 2_700)));
+        assert_eq!(of(&[change(-100, 0, 2_700)]), Some((Some(900), 2_700)));
+        assert_eq!(of(&[change(-3_000, 0, 2_700)]), Some((Some(-2_700), 2_700)));
+    }
+
     #[test]
     fn a_skipped_day_start_needs_the_time_three_hours_before() {
         let skip = |hours: i64, from: i64| OffsetChange {
@@ -2605,6 +2920,8 @@ mod tests {
             "Asia/Tokyo",          // repeats midnights 1948-1951
             "Atlantic/Azores",     // repeats a midnight every autumn
             "Asia/Kathmandu",      // +05:45
+            "Asia/Kolkata",        // +05:30, and +06:30 in the 1940s
+            "America/St_Johns",    // -03:30, with changes a minute after midnight until 2006
             "Australia/Lord_Howe", // half-hour daylight saving
             "Pacific/Apia",        // skips 2011-12-30
             "America/Phoenix",     // repeats the midnight that starts 1944, then goes back
@@ -2689,7 +3006,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(compared, 13 * 25 * 2);
+        assert_eq!(compared, 15 * 25 * 2);
         assert!(rows > 15_000, "{rows}");
     }
 }

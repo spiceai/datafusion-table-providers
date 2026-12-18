@@ -7,6 +7,13 @@
 //! `DataFusion` reads, and any other text is made a `timestamptz` first, which a session in UTC
 //! reads as `DataFusion` does.
 //!
+//! `PostgreSQL` also reads text that `DataFusion` does not, such as
+//! `'2026-12-05 12:00:00 AM +09:00'`. There is then nothing of `DataFusion`'s to send in its
+//! place, and the plan cannot tell `TIMESTAMPTZ '…'` from `TIMESTAMP '…'`, so a cast of such a
+//! constant to a `timestamp` or a `date` stays local, where it fails as it does on any other
+//! table. Only [`WITHOUT_A_ZONE`] is sent as written. So is such text without a type, which
+//! is compared as written: `PostgreSQL` reads it as the type of the column beside it.
+//!
 //! A cast to whole seconds or milliseconds stays local: the unparser leaves out the precision.
 
 use chrono::Datelike;
@@ -30,6 +37,10 @@ use super::{
 /// The functions that read text next to a timestamp as one.
 const ONE_TYPE: [&str; 5] = ["coalesce", "date_bin", "greatest", "least", "nullif"];
 
+/// The text that `PostgreSQL` reads as a time and `DataFusion` does not read, and that is known
+/// to hold no offset and no zone for `PostgreSQL` to ignore.
+const WITHOUT_A_ZONE: [&str; 2] = ["infinity", "-infinity"];
+
 /// A plan or an expression, with the offsets applied that the engine would ignore.
 pub(super) struct Applied<T> {
     pub result: Transformed<T>,
@@ -42,6 +53,10 @@ pub(super) struct Applied<T> {
 pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Applied<LogicalPlan>> {
     let mut incomplete = false;
     if !may_hold_an_offset(&plan)? {
+        debug_assert!(
+            leaves_every_expression(&plan, is_postgres),
+            "an offset to apply in {plan}"
+        );
         return Ok(Applied {
             result: Transformed::no(plan),
             incomplete,
@@ -52,16 +67,15 @@ pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Appl
             incomplete |= mixes_text_and_time(union);
         }
         let schema = expression_scope(&node);
-        // The columns of the other nodes are named after their expressions.
-        let keeps_names = !matches!(
-            node,
-            LogicalPlan::Filter(_)
-                | LogicalPlan::Join(_)
-                | LogicalPlan::Limit(_)
-                | LogicalPlan::Sort(_)
-                | LogicalPlan::TableScan(_)
-        );
+        let keeps_names = keeps_names(&node);
         node.map_expressions(|expr| {
+            if !may_hold_an_offset_in(&expr)? {
+                debug_assert!(
+                    leaves_as_it_is(&expr, schema.as_deref(), keeps_names, is_postgres),
+                    "an offset to apply in {expr}"
+                );
+                return Ok(Transformed::no(expr));
+            }
             let before = keeps_names.then(|| (expr.clone(), expr.schema_name().to_string()));
             let applied = match &schema {
                 Some(schema) => apply_offsets_in(expr, schema, keeps_names, is_postgres),
@@ -84,10 +98,27 @@ pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Appl
 /// Whether [`apply_offsets`] has nothing left to do in `plan`, and left nothing.
 pub(super) fn offsets_are_applied(plan: &LogicalPlan, is_postgres: bool) -> Result<bool> {
     if !may_hold_an_offset(plan)? {
+        debug_assert!(
+            leaves_every_expression(plan, is_postgres),
+            "an offset to apply in {plan}"
+        );
         return Ok(true);
     }
     let applied = apply_offsets(plan.clone(), is_postgres)?;
     Ok(!applied.result.transformed && !applied.incomplete)
+}
+
+/// Whether the expressions of `node` name its columns, as those of a projection or an
+/// aggregate do. The columns of the other nodes are named after their expressions.
+fn keeps_names(node: &LogicalPlan) -> bool {
+    !matches!(
+        node,
+        LogicalPlan::Filter(_)
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::TableScan(_)
+    )
 }
 
 /// Whether a column is text in one arm, where a constant is read in the type of the others.
@@ -103,19 +134,10 @@ fn mixes_text_and_time(union: &Union) -> bool {
 
 /// Whether there is anything in `plan` for [`Offsets`] to look at.
 fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
-    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
-            found = expr.exists(|expr| {
-                Ok(match expr {
-                    Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
-                        is_coarse(field.data_type())
-                            || (ignores_offsets(field.data_type()) && !is_constant(expr))
-                    }
-                    expr => text_in_utc(expr, &timestamp).is_some(),
-                })
-            })?;
+            found = may_hold_an_offset_in(expr)?;
             Ok(if found {
                 TreeNodeRecursion::Stop
             } else {
@@ -126,9 +148,85 @@ fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
+/// Whether there is anything in `expr` for [`Offsets`] to look at: a cast it may have to
+/// change or to refuse, or text with an offset. Without one, [`Offsets`] changes nothing and
+/// leaves nothing.
+fn may_hold_an_offset_in(expr: &Expr) -> Result<bool> {
+    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    expr.exists(|expr| {
+        Ok(match expr {
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                is_coarse(field.data_type())
+                    || (ignores_offsets(field.data_type())
+                        && (!is_constant(expr) || !is_read(expr, field.data_type())))
+            }
+            expr => text_in_utc(expr, &timestamp).is_some(),
+        })
+    })
+}
+
 /// Applies the offsets in one expression over the columns of `schema`. `keeps_names` is for
 /// one that a column is named after.
 pub(super) fn apply_offsets_in(
+    expr: Expr,
+    schema: &DFSchema,
+    keeps_names: bool,
+    is_postgres: bool,
+) -> Result<Applied<Expr>> {
+    // Most expressions hold no time at all, and are passed on without being rebuilt.
+    if !may_hold_an_offset_in(&expr)? {
+        debug_assert!(
+            leaves_as_it_is(&expr, Some(schema), keeps_names, is_postgres),
+            "an offset to apply in {expr}"
+        );
+        return Ok(Applied {
+            result: Transformed::no(expr),
+            incomplete: false,
+        });
+    }
+    apply_each_offset_in(expr, schema, keeps_names, is_postgres)
+}
+
+/// Whether the whole pass of [`Offsets`] changes nothing in `expr` and leaves nothing. Debug
+/// builds check with it each expression that [`may_hold_an_offset_in`] lets skip the pass.
+fn leaves_as_it_is(
+    expr: &Expr,
+    schema: Option<&DFSchema>,
+    keeps_names: bool,
+    is_postgres: bool,
+) -> bool {
+    let empty = DFSchema::empty();
+    apply_each_offset_in(
+        expr.clone(),
+        schema.unwrap_or(&empty),
+        keeps_names,
+        is_postgres,
+    )
+    .is_ok_and(|applied| !applied.result.transformed && !applied.incomplete)
+}
+
+/// [`leaves_as_it_is`] for each expression of `plan` and of its subqueries. Debug builds check
+/// with it each plan that [`may_hold_an_offset`] lets skip the pass.
+fn leaves_every_expression(plan: &LogicalPlan, is_postgres: bool) -> bool {
+    let mut leaves = true;
+    // The closures never fail.
+    let _ = plan.apply_with_subqueries(|node| {
+        let schema = expression_scope(node);
+        let keeps_names = keeps_names(node);
+        node.apply_expressions(|expr| {
+            leaves = leaves_as_it_is(expr, schema.as_deref(), keeps_names, is_postgres);
+            Ok(if leaves {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        })
+    });
+    leaves
+}
+
+/// [`apply_offsets_in`], for an expression that may hold one.
+fn apply_each_offset_in(
     expr: Expr,
     schema: &DFSchema,
     keeps_names: bool,
@@ -232,6 +330,11 @@ impl Offsets<'_> {
             return false;
         }
         if is_constant(expr) {
+            // What only `PostgreSQL` reads may hold an offset, which it would ignore here.
+            if !is_read(expr, data_type) {
+                self.incomplete = true;
+                return false;
+            }
             return self.apply(expr, data_type);
         }
         if !self.is_postgres {
@@ -329,13 +432,8 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
     if text.chars().skip(8).all(is_plain) {
         return None;
     }
-    let read = |data_type: &DataType| {
-        ScalarValue::Utf8(Some(text.to_string()))
-            .cast_to(data_type)
-            .ok()
-    };
     let (time, format) = if *data_type == DataType::Date32 {
-        match read(data_type)? {
+        match read(text, data_type)? {
             ScalarValue::Date32(Some(days)) => {
                 let day = Date32Type::to_naive_date_opt(days)?;
                 (day.and_time(chrono::NaiveTime::MIN), "%m-%d")
@@ -343,11 +441,7 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
             _ => return None,
         }
     } else {
-        // Microseconds reach further than nanoseconds.
-        let time = [TimeUnit::Nanosecond, TimeUnit::Microsecond]
-            .iter()
-            .find_map(|unit| read(&DataType::Timestamp(*unit, None)))?;
-        let time = match time {
+        let time = match read(text, data_type)? {
             // `PostgreSQL` would round it to a microsecond.
             ScalarValue::TimestampNanosecond(Some(nanos), _) if nanos % 1_000 != 0 => {
                 return Some(None)
@@ -371,6 +465,41 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
     };
     let in_utc = ScalarValue::Utf8(Some(in_utc));
     Some(Some(in_utc.cast_to(&value.data_type()).ok()?))
+}
+
+/// What `DataFusion` reads in `text` as a `data_type`: a day, or else a timestamp.
+fn read(text: &str, data_type: &DataType) -> Option<ScalarValue> {
+    let read = |data_type: &DataType| {
+        ScalarValue::Utf8(Some(text.to_string()))
+            .cast_to(data_type)
+            .ok()
+    };
+    if *data_type == DataType::Date32 {
+        return read(data_type);
+    }
+    // Microseconds reach further than nanoseconds.
+    [TimeUnit::Nanosecond, TimeUnit::Microsecond]
+        .iter()
+        .find_map(|unit| read(&DataType::Timestamp(*unit, None)))
+}
+
+/// Whether the constant `expr`, which is cast to `data_type`, is one that `DataFusion` reads
+/// too, or one of [`WITHOUT_A_ZONE`]. Anything that is not text is.
+fn is_read(expr: &Expr, data_type: &DataType) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return true;
+    };
+    let value = match value {
+        ScalarValue::Dictionary(_, value) => value.as_ref(),
+        value => value,
+    };
+    let Some(Some(text)) = value.try_as_str() else {
+        return true;
+    };
+    WITHOUT_A_ZONE
+        .iter()
+        .any(|known| text.trim().eq_ignore_ascii_case(known))
+        || read(text, data_type).is_some()
 }
 
 /// Whether `PostgreSQL` ignores an offset in text it reads as a `data_type`.
@@ -494,6 +623,16 @@ mod tests {
             "",
         ] {
             assert_eq!(text_in_utc(&text(same), &timestamp), None, "{same}");
+        }
+        // What `DataFusion` reads starts with a digit, so nothing that it reads with an offset
+        // is left as written for another start.
+        for unread in [
+            " 2026-12-05T00:00:00+09:00",
+            "+2026-12-05T00:00:00+09:00",
+            "Dec 5 2026 00:00:00 +09:00",
+        ] {
+            assert_eq!(read(unread, &timestamp), None, "{unread}");
+            assert_eq!(read(unread, &DataType::Date32), None, "{unread}");
         }
         // `PostgreSQL` would round it.
         let finer = text("2026-12-05T00:00:00.0000005+09:00");
