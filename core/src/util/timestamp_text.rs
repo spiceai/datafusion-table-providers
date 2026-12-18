@@ -53,6 +53,10 @@ pub(super) struct Applied<T> {
 pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Applied<LogicalPlan>> {
     let mut incomplete = false;
     if !may_hold_an_offset(&plan)? {
+        debug_assert!(
+            leaves_every_expression(&plan, is_postgres),
+            "an offset to apply in {plan}"
+        );
         return Ok(Applied {
             result: Transformed::no(plan),
             incomplete,
@@ -63,17 +67,13 @@ pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Appl
             incomplete |= mixes_text_and_time(union);
         }
         let schema = expression_scope(&node);
-        // The columns of the other nodes are named after their expressions.
-        let keeps_names = !matches!(
-            node,
-            LogicalPlan::Filter(_)
-                | LogicalPlan::Join(_)
-                | LogicalPlan::Limit(_)
-                | LogicalPlan::Sort(_)
-                | LogicalPlan::TableScan(_)
-        );
+        let keeps_names = keeps_names(&node);
         node.map_expressions(|expr| {
             if !may_hold_an_offset_in(&expr)? {
+                debug_assert!(
+                    leaves_as_it_is(&expr, schema.as_deref(), keeps_names, is_postgres),
+                    "an offset to apply in {expr}"
+                );
                 return Ok(Transformed::no(expr));
             }
             let before = keeps_names.then(|| (expr.clone(), expr.schema_name().to_string()));
@@ -98,10 +98,27 @@ pub(super) fn apply_offsets(plan: LogicalPlan, is_postgres: bool) -> Result<Appl
 /// Whether [`apply_offsets`] has nothing left to do in `plan`, and left nothing.
 pub(super) fn offsets_are_applied(plan: &LogicalPlan, is_postgres: bool) -> Result<bool> {
     if !may_hold_an_offset(plan)? {
+        debug_assert!(
+            leaves_every_expression(plan, is_postgres),
+            "an offset to apply in {plan}"
+        );
         return Ok(true);
     }
     let applied = apply_offsets(plan.clone(), is_postgres)?;
     Ok(!applied.result.transformed && !applied.incomplete)
+}
+
+/// Whether the expressions of `node` name its columns, as those of a projection or an
+/// aggregate do. The columns of the other nodes are named after their expressions.
+fn keeps_names(node: &LogicalPlan) -> bool {
+    !matches!(
+        node,
+        LogicalPlan::Filter(_)
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::TableScan(_)
+    )
 }
 
 /// Whether a column is text in one arm, where a constant is read in the type of the others.
@@ -159,8 +176,7 @@ pub(super) fn apply_offsets_in(
     // Most expressions hold no time at all, and are passed on without being rebuilt.
     if !may_hold_an_offset_in(&expr)? {
         debug_assert!(
-            apply_each_offset_in(expr.clone(), schema, keeps_names, is_postgres)
-                .is_ok_and(|applied| !applied.result.transformed && !applied.incomplete),
+            leaves_as_it_is(&expr, Some(schema), keeps_names, is_postgres),
             "an offset to apply in {expr}"
         );
         return Ok(Applied {
@@ -169,6 +185,44 @@ pub(super) fn apply_offsets_in(
         });
     }
     apply_each_offset_in(expr, schema, keeps_names, is_postgres)
+}
+
+/// Whether the whole pass of [`Offsets`] changes nothing in `expr` and leaves nothing. Debug
+/// builds check with it each expression that [`may_hold_an_offset_in`] lets skip the pass.
+fn leaves_as_it_is(
+    expr: &Expr,
+    schema: Option<&DFSchema>,
+    keeps_names: bool,
+    is_postgres: bool,
+) -> bool {
+    let empty = DFSchema::empty();
+    apply_each_offset_in(
+        expr.clone(),
+        schema.unwrap_or(&empty),
+        keeps_names,
+        is_postgres,
+    )
+    .is_ok_and(|applied| !applied.result.transformed && !applied.incomplete)
+}
+
+/// [`leaves_as_it_is`] for each expression of `plan` and of its subqueries. Debug builds check
+/// with it each plan that [`may_hold_an_offset`] lets skip the pass.
+fn leaves_every_expression(plan: &LogicalPlan, is_postgres: bool) -> bool {
+    let mut leaves = true;
+    // The closures never fail.
+    let _ = plan.apply_with_subqueries(|node| {
+        let schema = expression_scope(node);
+        let keeps_names = keeps_names(node);
+        node.apply_expressions(|expr| {
+            leaves = leaves_as_it_is(expr, schema.as_deref(), keeps_names, is_postgres);
+            Ok(if leaves {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        })
+    });
+    leaves
 }
 
 /// [`apply_offsets_in`], for an expression that may hold one.
