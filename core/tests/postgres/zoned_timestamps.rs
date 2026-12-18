@@ -826,8 +826,13 @@ async fn text_with_an_offset_matches_datafusion() {
                 plan.contains(" WHERE ") && !plan.contains("FilterExec"),
                 "{plan}"
             );
-            let local = Tables::run(&tables.local, &query).await;
-            assert!(local.is_err(), "{query}: {local:?}");
+            // A plain scan is sent the filter only after `DataFusion` has read the text, so it
+            // fails there with the error of the copy in memory.
+            let local = Tables::run(&tables.local, &query).await.expect_err(&query);
+            let scanned = Tables::run(&tables.scanned, &query)
+                .await
+                .expect_err(&query);
+            assert_eq!(scanned, local, "{query}");
         }
 
         let fields = ["id", "ts"].map(|name| {
