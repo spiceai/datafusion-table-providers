@@ -10,7 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use adbc_core::constants::{ADBC_INFO_DRIVER_NAME, ADBC_OPTION_VALUE_DISABLED};
+use adbc_core::constants::{
+    ADBC_CONNECTION_OPTION_AUTOCOMMIT, ADBC_INFO_DRIVER_NAME, ADBC_OPTION_VALUE_DISABLED,
+    ADBC_OPTION_VALUE_ENABLED,
+};
 use adbc_core::error::Status;
 use adbc_core::options::{InfoCode, OptionConnection};
 use adbc_core::{Connection, Database, Statement};
@@ -212,19 +215,40 @@ fn reported_driver_name(
 /// # Errors
 ///
 /// When the statement fails, when the server does not report its version and the session's
-/// time zone, or when the session is not in UTC after the statement.
+/// time zone, when the session is not in UTC after the statement, or when the connection does
+/// not say whether it commits each statement, or fails to commit.
 fn prepare_postgres_session<C: Connection>(
     conn: &mut C,
 ) -> adbc_core::error::Result<ZonedTimestamps> {
     run_session_statement(conn, SET_SESSION_TIME_ZONE)?;
-    // With autocommit off the statement runs in a transaction, which a later rollback undoes.
-    if conn
+    let rule = read_zoned_timestamps(conn, POSTGRES_SERVER_SQL)?;
+    // With autocommit off the statements above run in a transaction, which a later rollback
+    // would undo. Committing it hands the connection out idle, with its session in UTC.
+    let autocommit = conn
         .get_option_string(OptionConnection::AutoCommit)
-        .is_ok_and(|autocommit| autocommit == ADBC_OPTION_VALUE_DISABLED)
-    {
-        conn.commit()?;
+        .map_err(|source| adbc_core::error::Error {
+            message: format!(
+                "Spice could not read whether the connection commits each statement \
+                 (`{ADBC_CONNECTION_OPTION_AUTOCOMMIT}`), which it needs to know to keep the session in UTC: {}",
+                source.message
+            ),
+            ..source
+        })?;
+    match autocommit.as_str() {
+        ADBC_OPTION_VALUE_ENABLED => {}
+        ADBC_OPTION_VALUE_DISABLED => conn.commit()?,
+        other => {
+            return Err(adbc_core::error::Error::with_message_and_status(
+                format!(
+                    "the connection reports `{ADBC_CONNECTION_OPTION_AUTOCOMMIT}` as '{other}', neither \
+                     '{ADBC_OPTION_VALUE_ENABLED}' nor '{ADBC_OPTION_VALUE_DISABLED}', so Spice \
+                     cannot tell whether the session stays in UTC"
+                ),
+                Status::InvalidState,
+            ))
+        }
     }
-    read_zoned_timestamps(conn, POSTGRES_SERVER_SQL)
+    Ok(rule)
 }
 
 fn run_session_statement<C: Connection>(conn: &mut C, sql: &str) -> adbc_core::error::Result<()> {
@@ -701,7 +725,9 @@ mod test {
     /// A driver counts as another than the `PostgreSQL` one only when it says so: by another
     /// name, by a reply without one, or by having no `GetInfo`. A `GetInfo` that fails
     /// otherwise, or a reply that cannot be read, leaves the driver unknown, and the connection
-    /// is refused.
+    /// is refused. Live drivers: `SQLite` in
+    /// `a_pool_knows_its_driver_by_the_name_the_driver_reports`, `DuckDB` in
+    /// `test_adbc_connection_pool`, `PostgreSQL` in `a_postgres_pool_runs_every_session_in_utc`.
     #[test]
     fn a_driver_is_another_than_postgres_only_when_it_says_so() {
         use arrow::array::{
@@ -831,39 +857,17 @@ mod test {
                 .expect_err("a name that is not text");
             assert!(err.message.contains(expected), "{}", err.message);
         }
-
-        // A live driver other than the `PostgreSQL` one: the pool hands its connection out
-        // and gives its tables no rule, whether or not the driver reports a name.
-        match try_get_db() {
-            Ok(db) => {
-                let pool = AdbcConnectionPoolBuilder::new(db)
-                    .with_max_size(Some(1))
-                    .build()
-                    .expect("a DuckDB pool");
-                let conn = pool
-                    .pool
-                    .get()
-                    .expect("a DuckDB connection, which is not refused");
-                let name = driver_name(&*conn).expect("a reply");
-                assert_ne!(name.as_deref(), Some(POSTGRES_DRIVER_NAME));
-                assert!(
-                    matches!(pool.zoned_timestamps.get(), Some(None)),
-                    "DuckDB ({name:?}) gives its tables no rule"
-                );
-            }
-            Err(err) => skip_outside_ci(&format!(
-                "the DuckDB part of a_driver_is_another_than_postgres_only_when_it_says_so needs \
-                 the DuckDB ADBC driver: {err}"
-            )),
-        }
     }
 
     /// A pool of the `PostgreSQL` driver on a database whose sessions default to another zone:
-    /// every connection runs in UTC, and the factory gives its tables the rule of the server's
-    /// version. Runs where `ADBC_POSTGRESQL_TEST_URI` names such a database and the driver loads
-    /// as `postgresql`; `test/spicescript/adbc-postgres.yaml` in Spice runs the same path with
-    /// rows compared against `PostgreSQL`.
-    #[tokio::test]
+    /// every connection runs in UTC, the factory gives its tables the rule of the server's
+    /// version, a scan counts the rows `PostgreSQL` counts in UTC, the driver's bind of a
+    /// `timestamptz` leaves the session in UTC, and without autocommit a connection waits
+    /// outside a transaction and keeps UTC through a rollback. Runs where
+    /// `ADBC_POSTGRESQL_TEST_URI` names such a database and the driver loads as `postgresql`, and
+    /// fails in CI without them; `test/spicescript/adbc-postgres.yaml` in Spice runs the same
+    /// path through `spiced`.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_postgres_pool_runs_every_session_in_utc() {
         let Ok(uri) = std::env::var("ADBC_POSTGRESQL_TEST_URI") else {
             skip_outside_ci(
@@ -922,20 +926,26 @@ mod test {
             "{version}"
         );
 
-        // A table from the factory takes the pool's rule.
+        // A table from the factory takes the pool's rule, and its scans answer as the server
+        // does in UTC: a bound without an offset is a time in UTC, and one with an offset its
+        // instant. The rows are every half hour over two days, across the midnight of Seoul.
         let pool = Arc::new(pool);
         let mut conn = pool.pool.get().expect("a connection");
-        run_session_statement(
-            &mut *conn,
-            "CREATE TABLE IF NOT EXISTS adbc_pool_zone_rule_check (ts timestamptz)",
-        )
-        .expect("the table");
+        for sql in [
+            "DROP TABLE IF EXISTS adbc_pool_zone_rows",
+            "CREATE TABLE adbc_pool_zone_rows AS SELECT g AS id, \
+             TIMESTAMPTZ '2026-01-01 00:15:00+00' + g * INTERVAL '30 minutes' AS ts \
+             FROM generate_series(0, 95) AS g",
+        ] {
+            run_session_statement(&mut *conn, sql).expect("the table");
+        }
         drop(conn);
-        let factory =
-            crate::adbc::AdbcTableFactory::new(Arc::clone(&pool)).with_federation_enabled(false);
+        let factory = crate::adbc::AdbcTableFactory::new(Arc::clone(&pool));
+        #[cfg(feature = "adbc-federation")]
+        let factory = factory.with_federation_enabled(false);
         let provider = factory
             .table_provider(
-                datafusion::common::TableReference::bare("adbc_pool_zone_rule_check"),
+                datafusion::common::TableReference::bare("adbc_pool_zone_rows"),
                 None,
             )
             .await
@@ -946,14 +956,132 @@ mod test {
                 RecordBatch,
             >>()
             .expect("an ADBC table, without federation");
-        let table_rule = table
-            .base_table
-            .zoned_timestamps()
-            .map(|rule| format!("{rule:?}"));
+        assert_eq!(
+            table
+                .base_table
+                .zoned_timestamps()
+                .map(|rule| format!("{rule:?}")),
+            Some(format!("{rule:?}"))
+        );
+        let ctx = datafusion::execution::context::SessionContext::new();
+        ctx.register_table("zone_rows", Arc::clone(&provider))
+            .expect("register the table");
+        let mut counts = Vec::new();
+        for (bound, instant) in [
+            ("TIMESTAMP '2026-01-02 00:00:00'", "2026-01-02 00:00:00+00"),
+            ("'2026-01-02T00:00:00+09:00'", "2026-01-02 00:00:00+09"),
+        ] {
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT count(id) AS n FROM zone_rows WHERE ts < {bound}"
+                ))
+                .await
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("run the query");
+            let through_the_table = arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format")
+                .to_string();
+            let mut conn = pool.pool.get().expect("a connection");
+            let (oracle, _) = query_two_texts(
+                &mut *conn,
+                &format!(
+                    "SELECT count(*), 0 FROM adbc_pool_zone_rows WHERE ts < TIMESTAMPTZ '{instant}'"
+                ),
+            )
+            .expect("the count")
+            .expect("a row");
+            assert!(
+                through_the_table.contains(&format!("| {oracle} ")),
+                "ts < {bound}: PostgreSQL counts {oracle} rows before {instant}, the table \
+                 answers\n{through_the_table}"
+            );
+            counts.push(oracle);
+        }
+        // In a session in Asia/Seoul, or with the offset dropped, each count would be the other.
+        assert_eq!(counts, ["48", "30"]);
+
+        // The driver's own bind of a `timestamptz` sets the zone to UTC and then restores the
+        // one it found, so the connection it ran on is still in UTC when handed out again.
         let mut conn = pool.pool.get().expect("a connection");
-        run_session_statement(&mut *conn, "DROP TABLE adbc_pool_zone_rule_check")
+        let mut statement = conn.new_statement().expect("a statement");
+        statement
+            .set_sql_query("INSERT INTO adbc_pool_zone_rows VALUES ($1, $2)")
+            .expect("the insert");
+        statement
+            .bind(
+                RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(arrow::array::Int32Array::from(vec![96])) as ArrayRef,
+                    ),
+                    (
+                        "ts",
+                        Arc::new(
+                            arrow::array::TimestampMicrosecondArray::from(vec![0])
+                                .with_timezone("UTC"),
+                        ) as ArrayRef,
+                    ),
+                ])
+                .expect("a row"),
+            )
+            .expect("bind the row");
+        statement.execute_update().expect("insert the row");
+        drop(statement);
+        let (_, zone) = query_two_texts(
+            &mut *conn,
+            "SELECT 0, pg_catalog.current_setting('TimeZone')",
+        )
+        .expect("the zone")
+        .expect("a row");
+        assert_eq!(zone, "UTC", "the bind leaves the session in UTC");
+        run_session_statement(&mut *conn, "DROP TABLE adbc_pool_zone_rows")
             .expect("drop the table");
-        assert_eq!(table_rule, Some(format!("{rule:?}")));
+        drop(conn);
+
+        // Without autocommit, a connection is handed out idle, outside a transaction, with its
+        // session in UTC, and a rollback keeps the zone the pool committed.
+        let separator = if uri.contains('?') { '&' } else { '?' };
+        let db = driver
+            .new_database_with_opts([(
+                OptionDatabase::Uri,
+                format!("{uri}{separator}application_name=adbc_pool_without_autocommit")
+                    .as_str()
+                    .into(),
+            )])
+            .expect("a database");
+        let manual = AdbcConnectionPoolBuilder::new(db)
+            .with_conn_options([(
+                ADBC_CONNECTION_OPTION_AUTOCOMMIT.to_string(),
+                ADBC_OPTION_VALUE_DISABLED.to_string(),
+            )])
+            .with_max_size(Some(1))
+            .build()
+            .expect("a pool without autocommit");
+        let mut observer = pool.pool.get().expect("a connection");
+        let (sessions, states) = query_two_texts(
+            &mut *observer,
+            "SELECT count(*), string_agg(state, ',') FROM pg_catalog.pg_stat_activity \
+             WHERE application_name = 'adbc_pool_without_autocommit'",
+        )
+        .expect("the sessions")
+        .expect("a row");
+        assert_eq!(
+            (sessions.as_str(), states.as_str()),
+            ("1", "idle"),
+            "the pool's connection waits outside a transaction"
+        );
+        drop(observer);
+        let mut conn = manual.pool.get().expect("a connection");
+        conn.rollback().expect("roll back");
+        let (_, zone) = query_two_texts(
+            &mut *conn,
+            "SELECT 0, pg_catalog.current_setting('TimeZone')",
+        )
+        .expect("the zone")
+        .expect("a row");
+        assert_eq!(zone, "UTC", "a rollback keeps the session in UTC");
     }
 
     /// The rule a pool to `PostgreSQL` gives its tables follows the version the server reports,
@@ -1019,14 +1147,16 @@ mod test {
         }
     }
 
+    /// A pool of a driver other than the `PostgreSQL` one, `DuckDB`, hands out its connections:
+    /// the driver is told apart by the name it reports.
     #[tokio::test]
     async fn test_adbc_connection_pool() {
         let db = match try_get_db() {
             Ok(db) => db,
             Err(err) => {
-                eprintln!(
-                    "Skipping test_adbc_connection_pool because DuckDB ADBC driver was not found: {err}"
-                );
+                skip_outside_ci(&format!(
+                    "test_adbc_connection_pool needs the DuckDB ADBC driver: {err}"
+                ));
                 return;
             }
         };
