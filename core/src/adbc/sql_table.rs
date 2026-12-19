@@ -40,7 +40,7 @@ use datafusion::{
         stream::RecordBatchStreamAdapter,
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     },
-    sql::unparser::dialect::Dialect,
+    sql::unparser::dialect::{Dialect, PostgreSqlDialect},
 };
 
 pub struct AdbcDBTable<T: 'static, P: 'static> {
@@ -64,6 +64,11 @@ impl<T, P> AdbcDBTable<T, P> {
     /// it. The rule answers as `DataFusion` does only on a connection whose session is in UTC,
     /// so take it from the pool that runs its sessions so:
     /// [`ADBCPool::zoned_timestamps`](crate::sql::db_connection_pool::adbcpool::ADBCPool::zoned_timestamps).
+    ///
+    /// The rule writes `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a
+    /// table given the rule and no `dialect` writes in the `PostgreSQL` dialect, as the
+    /// `PostgreSQL` table does. A table without the rule and without a `dialect` writes in
+    /// `DataFusion`'s default dialect.
     pub fn new_with_schema(
         pool: &Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         schema: impl Into<SchemaRef>,
@@ -77,6 +82,11 @@ impl<T, P> AdbcDBTable<T, P> {
     ) -> Self {
         let mut base_table = SqlTable::new_with_schema("adbc", pool, schema, table_reference, None);
 
+        let dialect = dialect.or_else(|| {
+            zoned_timestamps
+                .as_ref()
+                .map(|_| Arc::new(PostgreSqlDialect {}) as Arc<dyn Dialect + Send + Sync>)
+        });
         if let Some(d) = dialect {
             base_table = base_table.with_dialect(d);
         }
@@ -335,7 +345,7 @@ mod tests {
     use datafusion::common::TableReference;
     use datafusion::datasource::TableProvider;
     use datafusion::logical_expr::{cast, col, lit, TableProviderFilterPushDown};
-    use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+    use datafusion::sql::unparser::dialect::{Dialect, PostgreSqlDialect};
 
     use super::AdbcDBTable;
     use crate::sql::db_connection_pool::{
@@ -461,6 +471,114 @@ mod tests {
                 .expect("unparse the plan")
                 .to_string();
             assert!(sql.contains(expected), "{sql}");
+        }
+    }
+
+    /// A table given the rule of `PostgreSQL`'s zoned timestamps and no dialect, as Spice
+    /// builds an ADBC table on the `PostgreSQL` driver, writes the rule's SQL as the
+    /// `PostgreSQL` table does, in a scan and in a federated plan. The local hour in a zone
+    /// whose offset has changed is read through an `ARRAY[…]` of its offsets, which
+    /// `DataFusion`'s default dialect writes as `[…]`, a syntax error to `PostgreSQL`. A table
+    /// without the rule and without a dialect keeps the default dialect.
+    #[test]
+    fn a_table_with_the_postgres_rule_and_no_dialect_writes_postgres_sql() {
+        use datafusion::functions::expr_fn::date_part;
+
+        let timestamp =
+            |zone: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, zone.map(Arc::from));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            timestamp(Some("UTC")),
+            true,
+        )]));
+        let pool = Arc::new(MockDBPool {})
+            as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+        let table = |dialect: Option<Arc<dyn Dialect + Send + Sync>>,
+                     zoned: Option<ZonedTimestamps>| {
+            AdbcDBTable::new_with_schema(
+                &pool,
+                Arc::clone(&schema),
+                TableReference::bare("users"),
+                dialect,
+                zoned,
+                #[cfg(feature = "adbc-federation")]
+                None,
+                #[cfg(feature = "adbc-federation")]
+                vec![],
+            )
+        };
+        let unset = table(None, Some(ZonedTimestamps::postgres()));
+        let postgres = table(
+            Some(Arc::new(PostgreSqlDialect {})),
+            Some(ZonedTimestamps::postgres()),
+        );
+        let neither = table(None, None);
+        assert!(
+            !neither
+                .base_table
+                .dialect_arc()
+                .use_array_keyword_for_array_literals(),
+            "a table without the rule keeps the default dialect"
+        );
+
+        let hour_in_new_york = date_part(
+            lit("hour"),
+            cast(col("users.ts"), timestamp(Some("America/New_York"))),
+        )
+        .eq(lit(0));
+        let scan_sql = |table: &AdbcDBTable<(), &'static dyn ToString>| {
+            assert_eq!(
+                table
+                    .supports_filters_pushdown(&[&hour_in_new_york])
+                    .expect("support"),
+                [TableProviderFilterPushDown::Exact]
+            );
+            table
+                .base_table
+                .scan_to_sql(None, std::slice::from_ref(&hour_in_new_york), None)
+                .expect("a filter that is supported")
+        };
+        let sql = scan_sql(&unset);
+        assert!(sql.contains("ARRAY["), "{sql}");
+        assert_eq!(sql, scan_sql(&postgres));
+
+        // The federated plan is written in the dialect the table gives its executor.
+        #[cfg(feature = "adbc-federation")]
+        {
+            use datafusion::datasource::provider_as_source;
+            use datafusion::logical_expr::LogicalPlanBuilder;
+            use datafusion::optimizer::{Optimizer, OptimizerContext};
+            use datafusion::sql::unparser::Unparser;
+            use datafusion_federation::sql::SQLExecutor;
+
+            let federated_sql = |table: AdbcDBTable<(), &'static dyn ToString>| {
+                let table = Arc::new(table);
+                let plan = LogicalPlanBuilder::scan(
+                    "users",
+                    provider_as_source(Arc::clone(&table) as Arc<dyn TableProvider>),
+                    None,
+                )
+                .and_then(|plan| plan.filter(hour_in_new_york.clone()))
+                .and_then(LogicalPlanBuilder::build)
+                .expect("plan the scan");
+                let plan = Optimizer::with_rules(table.pre_federation_optimizer_rules())
+                    .optimize(plan, &OptimizerContext::new(), |_, _| {})
+                    .expect("rewrite the plan");
+                assert!(table.can_execute_plan(&plan), "{plan}");
+                Unparser::new(SQLExecutor::dialect(table.as_ref()).as_ref())
+                    .plan_to_sql(&plan)
+                    .expect("unparse the plan")
+                    .to_string()
+            };
+            let sql = federated_sql(table(None, Some(ZonedTimestamps::postgres())));
+            assert!(sql.contains("ARRAY["), "{sql}");
+            assert_eq!(
+                sql,
+                federated_sql(table(
+                    Some(Arc::new(PostgreSqlDialect {})),
+                    Some(ZonedTimestamps::postgres())
+                ))
+            );
         }
     }
 }

@@ -1002,6 +1002,38 @@ mod test {
         // In a session in Asia/Seoul, or with the offset dropped, each count would be the other.
         assert_eq!(counts, ["48", "30"]);
 
+        // A local hour in a zone whose offset has changed is read through the zone's offsets,
+        // which the table writes in the `PostgreSQL` dialect: an `ARRAY[…]`, not `[…]`. Every
+        // hour holds four rows in any zone, so the first and last of them tell the zones apart.
+        let batches = ctx
+            .sql(
+                "SELECT min(id) AS first, max(id) AS last FROM zone_rows \
+                 WHERE extract(hour FROM ts AT TIME ZONE 'America/New_York') = 19",
+            )
+            .await
+            .expect("plan the query")
+            .collect()
+            .await
+            .expect("run the query");
+        let through_the_table = arrow::util::pretty::pretty_format_batches(&batches)
+            .expect("format")
+            .to_string();
+        let mut conn = pool.pool.get().expect("a connection");
+        let (first, last) = query_two_texts(
+            &mut *conn,
+            "SELECT min(id)::text, max(id)::text FROM adbc_pool_zone_rows \
+             WHERE extract(hour FROM ts AT TIME ZONE 'America/New_York') = 19",
+        )
+        .expect("the rows")
+        .expect("a row");
+        drop(conn);
+        assert_eq!((first.as_str(), last.as_str()), ("0", "49"));
+        assert_eq!(
+            through_the_table,
+            "+-------+------+\n| first | last |\n+-------+------+\n| 0     | 49   |\n+-------+------+",
+            "PostgreSQL gives ids {first} to {last} for 19:00 in New York"
+        );
+
         // The driver's own bind of a `timestamptz` sets the zone to UTC and then restores the
         // one it found, so the connection it ran on is still in UTC when handed out again.
         let mut conn = pool.pool.get().expect("a connection");
