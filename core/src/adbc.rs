@@ -44,7 +44,7 @@ use self::sql_table::AdbcDBTable;
 #[cfg(feature = "adbc-federation")]
 mod federation;
 
-mod sql_table;
+pub(crate) mod sql_table;
 mod write;
 
 #[derive(Debug, Snafu)]
@@ -164,19 +164,17 @@ where
         let zoned_timestamps = self.pool.zoned_timestamps().await?;
         let dyn_pool: Arc<DynAdbcConnectionPool<D>> = pool;
 
-        let table_provider = Arc::new(
-            AdbcDBTable::new_with_schema(
-                &dyn_pool,
-                Arc::clone(&schema),
-                table_reference.clone(),
-                dialect,
-                #[cfg(feature = "adbc-federation")]
-                self.function_support.clone(),
-                #[cfg(feature = "adbc-federation")]
-                self.pre_federation_optimizer_rules.clone(),
-            )
-            .with_zoned_timestamps(zoned_timestamps),
-        );
+        let table_provider = Arc::new(AdbcDBTable::new_with_schema(
+            &dyn_pool,
+            Arc::clone(&schema),
+            table_reference.clone(),
+            dialect,
+            zoned_timestamps,
+            #[cfg(feature = "adbc-federation")]
+            self.function_support.clone(),
+            #[cfg(feature = "adbc-federation")]
+            self.pre_federation_optimizer_rules.clone(),
+        ));
 
         #[cfg(feature = "adbc-federation")]
         let table_provider: Arc<dyn TableProvider> = if self.federation_enabled {

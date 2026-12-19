@@ -98,12 +98,31 @@ where
     C: Connection + Send + 'static,
 {
     fn on_acquire(&self, conn: &mut C) -> std::result::Result<(), AdbcError> {
-        let rule = if driver_name(conn).as_deref() == Some(POSTGRES_DRIVER_NAME) {
+        let postgres = driver_name(conn).as_deref() == Some(POSTGRES_DRIVER_NAME);
+        let rule = if postgres {
             Some(prepare_postgres_session(conn).map_err(AdbcError)?)
         } else {
             None
         };
-        self.zoned_timestamps.get_or_init(|| rule);
+        // One pool reaches one server through one driver. A connection that reports otherwise
+        // than the pool's first is refused, so that no table sends SQL written for a session
+        // in UTC to a session that is not, or the other way around.
+        let pool_is_postgres = self.zoned_timestamps.get_or_init(|| rule).is_some();
+        if pool_is_postgres != postgres {
+            return Err(AdbcError(adbc_core::error::Error::with_message_and_status(
+                format!(
+                    "the connection's driver {} `{POSTGRES_DRIVER_NAME}`, and the pool's first \
+                     connection's {}; Spice uses a pool only through one driver",
+                    if postgres {
+                        "reports"
+                    } else {
+                        "does not report"
+                    },
+                    if pool_is_postgres { "did" } else { "did not" },
+                ),
+                Status::InvalidState,
+            )));
+        }
         for sql in self.statements.iter() {
             run_session_statement(conn, sql).map_err(AdbcError)?;
         }
@@ -410,15 +429,6 @@ where
         }
     }
 
-    /// Gives the pool's tables `rule` before the first connection finds one, so tests can
-    /// check that tables take the pool's rule on an engine other than `PostgreSQL`.
-    #[cfg(test)]
-    pub(crate) fn assume_zoned_timestamps(&self, rule: Option<ZonedTimestamps>) {
-        self.zoned_timestamps
-            .set(rule)
-            .expect("no connection has found the rule yet");
-    }
-
     pub fn connect_sync(
         self: Arc<Self>,
     ) -> Result<Box<dyn DbConnection<r2d2::PooledConnection<AdbcConnectionManager<D>>, RecordBatch>>>
@@ -602,9 +612,119 @@ mod test {
             .expect("the pool opens a connection")
             .is_none());
         assert!(matches!(pool.zoned_timestamps.get(), Some(None)));
-        let conn = pool.pool.get().expect("a connection");
+        let mut conn = pool.pool.get().expect("a connection");
         assert_eq!(driver_name(&*conn).as_deref(), Some("ADBC SQLite Driver"));
-        assert_ne!(Some("ADBC SQLite Driver"), Some(POSTGRES_DRIVER_NAME));
+
+        // A pool whose first connection was `PostgreSQL`'s refuses one that is not.
+        let postgres_pool = SessionSetup {
+            statements: Vec::new().into(),
+            zoned_timestamps: Arc::new(OnceLock::from(Some(ZonedTimestamps::postgres()))),
+        };
+        let err = r2d2::CustomizeConnection::on_acquire(&postgres_pool, &mut *conn)
+            .expect_err("a connection of another driver is refused");
+        assert!(
+            err.0.message.contains(
+                "the connection's driver does not report `ADBC PostgreSQL Driver`, and the \
+                 pool's first connection's did"
+            ),
+            "{}",
+            err.0.message
+        );
+    }
+
+    /// A pool of the `PostgreSQL` driver on a database whose sessions default to another zone:
+    /// every connection runs in UTC, and the factory gives its tables the rule of the server's
+    /// version. Runs where `ADBC_POSTGRESQL_TEST_URI` names such a database and the driver loads
+    /// as `postgresql`; `test/spicescript/adbc-postgres.yaml` in Spice runs the same path with
+    /// rows compared against `PostgreSQL`.
+    #[tokio::test]
+    async fn a_postgres_pool_runs_every_session_in_utc() {
+        let Ok(uri) = std::env::var("ADBC_POSTGRESQL_TEST_URI") else {
+            eprintln!("Skipping a_postgres_pool_runs_every_session_in_utc: ADBC_POSTGRESQL_TEST_URI is not set");
+            return;
+        };
+        let mut driver = ManagedDriver::load_from_name(
+            "postgresql",
+            None,
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        )
+        .expect("the PostgreSQL ADBC driver");
+        let db = driver
+            .new_database_with_opts([(OptionDatabase::Uri, uri.as_str().into())])
+            .expect("a database");
+        let pool = AdbcConnectionPoolBuilder::new(db)
+            .with_max_size(Some(2))
+            .with_min_idle(Some(0))
+            .build()
+            .expect("a pool");
+        let mut first = pool.pool.get().expect("a first connection");
+        let mut second = pool.pool.get().expect("a second connection");
+        for conn in [&mut first, &mut second] {
+            let (default_zone, zone) = query_two_texts(
+                &mut **conn,
+                "SELECT reset_val, pg_catalog.current_setting('TimeZone') FROM pg_catalog.pg_settings WHERE name = 'TimeZone'",
+            )
+            .expect("the zones")
+            .expect("a row");
+            assert_ne!(
+                default_zone, "UTC",
+                "the database must default to another zone"
+            );
+            assert_eq!(zone, "UTC", "the session runs in UTC");
+        }
+        let (version, _) = query_two_texts(&mut *first, POSTGRES_SERVER_SQL)
+            .expect("the version")
+            .expect("a row");
+        drop((first, second));
+        let rule = pool
+            .zoned_timestamps()
+            .await
+            .expect("the pool's rule")
+            .expect("a rule for PostgreSQL");
+        assert_eq!(
+            format!("{rule:?}"),
+            format!("{:?}", ZonedTimestamps::for_server(&version))
+        );
+        assert_eq!(
+            format!("{rule:?}"),
+            format!("{:?}", ZonedTimestamps::postgres()),
+            "{version}"
+        );
+
+        // A table from the factory takes the pool's rule.
+        let pool = Arc::new(pool);
+        let mut conn = pool.pool.get().expect("a connection");
+        run_session_statement(
+            &mut *conn,
+            "CREATE TABLE IF NOT EXISTS adbc_pool_zone_rule_check (ts timestamptz)",
+        )
+        .expect("the table");
+        drop(conn);
+        let factory =
+            crate::adbc::AdbcTableFactory::new(Arc::clone(&pool)).with_federation_enabled(false);
+        let provider = factory
+            .table_provider(
+                datafusion::common::TableReference::bare("adbc_pool_zone_rule_check"),
+                None,
+            )
+            .await
+            .expect("a table");
+        let table = provider
+            .downcast_ref::<crate::adbc::sql_table::AdbcDBTable<
+                r2d2::PooledConnection<AdbcConnectionManager<ManagedDatabase>>,
+                RecordBatch,
+            >>()
+            .expect("an ADBC table, without federation");
+        let table_rule = table
+            .base_table
+            .zoned_timestamps()
+            .map(|rule| format!("{rule:?}"));
+        let mut conn = pool.pool.get().expect("a connection");
+        run_session_statement(&mut *conn, "DROP TABLE adbc_pool_zone_rule_check")
+            .expect("drop the table");
+        assert_eq!(table_rule, Some(format!("{rule:?}")));
     }
 
     /// The rule a pool to `PostgreSQL` gives its tables follows the version the server reports,
