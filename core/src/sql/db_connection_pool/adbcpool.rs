@@ -98,7 +98,19 @@ where
     C: Connection + Send + 'static,
 {
     fn on_acquire(&self, conn: &mut C) -> std::result::Result<(), AdbcError> {
-        let postgres = driver_name(conn).as_deref() == Some(POSTGRES_DRIVER_NAME);
+        let postgres = driver_name(conn)
+            .map_err(|source| {
+                AdbcError(adbc_core::error::Error {
+                    message: format!(
+                        "Spice could not tell whether the connection's driver is \
+                         `{POSTGRES_DRIVER_NAME}`, whose sessions it must run in UTC: {}",
+                        source.message
+                    ),
+                    ..source
+                })
+            })?
+            .as_deref()
+            == Some(POSTGRES_DRIVER_NAME);
         let rule = if postgres {
             Some(prepare_postgres_session(conn).map_err(AdbcError)?)
         } else {
@@ -130,30 +142,68 @@ where
     }
 }
 
-/// The name the driver of `conn` reports for itself, or `None` when it reports none.
-fn driver_name<C: Connection>(conn: &C) -> Option<String> {
-    let reader = match conn.get_info(Some(HashSet::from([InfoCode::DriverName]))) {
+/// The name the driver of `conn` reports for itself; see [`reported_driver_name`].
+fn driver_name<C: Connection>(conn: &C) -> adbc_core::error::Result<Option<String>> {
+    reported_driver_name(conn.get_info(Some(HashSet::from([InfoCode::DriverName]))))
+}
+
+/// The driver name in a reply to `GetInfo`. `None` when the driver has no `GetInfo` or leaves
+/// the name out of its reply (`DuckDB` does both for some codes): the `PostgreSQL` driver
+/// always reports its name.
+///
+/// # Errors
+///
+/// When `GetInfo` fails otherwise, or its reply cannot be read: the driver is then unknown, so
+/// it may be the `PostgreSQL` one.
+fn reported_driver_name(
+    info: adbc_core::error::Result<Box<dyn RecordBatchReader + Send + 'static>>,
+) -> adbc_core::error::Result<Option<String>> {
+    let reader = match info {
         Ok(reader) => reader,
-        Err(e) => {
-            tracing::debug!("The ADBC driver did not report its name: {e}");
-            return None;
-        }
+        Err(e) if e.status == Status::NotImplemented => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let unreadable = |what: String| {
+        adbc_core::error::Error::with_message_and_status(
+            format!("the driver's reply to `GetInfo` {what}"),
+            Status::Internal,
+        )
     };
     for batch in reader {
-        let batch = batch.ok()?;
-        let codes = batch.column(0).as_primitive_opt::<UInt32Type>()?;
-        let values = batch.column(1).as_any().downcast_ref::<UnionArray>()?;
+        let batch = batch.map_err(|e| unreadable(format!("could not be read: {e}")))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let (Some(codes), Some(values)) = (
+            batch
+                .columns()
+                .first()
+                .and_then(|codes| codes.as_primitive_opt::<UInt32Type>()),
+            batch
+                .columns()
+                .get(1)
+                .and_then(|values| values.as_any().downcast_ref::<UnionArray>()),
+        ) else {
+            return Err(unreadable(format!(
+                "has the columns {}, not a code and a union of values",
+                batch.schema()
+            )));
+        };
         for row in 0..batch.num_rows() {
             if codes.value(row) != ADBC_INFO_DRIVER_NAME {
                 continue;
             }
             let value = values.value(row);
-            if let Some(name) = value.as_string_opt::<i32>() {
-                return (!name.is_null(0)).then(|| name.value(0).to_string());
-            }
+            return match value.as_string_opt::<i32>() {
+                Some(name) if !name.is_null(0) => Ok(Some(name.value(0).to_string())),
+                _ => Err(unreadable(format!(
+                    "gives the driver's name as {}, not as text",
+                    value.data_type()
+                ))),
+            };
         }
     }
-    None
+    Ok(None)
 }
 
 /// Runs [`SET_SESSION_TIME_ZONE`] on a connection of the `PostgreSQL` driver, and gives the rule
@@ -613,7 +663,10 @@ mod test {
             .is_none());
         assert!(matches!(pool.zoned_timestamps.get(), Some(None)));
         let mut conn = pool.pool.get().expect("a connection");
-        assert_eq!(driver_name(&*conn).as_deref(), Some("ADBC SQLite Driver"));
+        assert_eq!(
+            driver_name(&*conn).expect("a name").as_deref(),
+            Some("ADBC SQLite Driver")
+        );
 
         // A pool whose first connection was `PostgreSQL`'s refuses one that is not.
         let postgres_pool = SessionSetup {
@@ -630,6 +683,76 @@ mod test {
             "{}",
             err.0.message
         );
+    }
+
+    /// A driver counts as another than the `PostgreSQL` one only when it says so: by another
+    /// name, by a reply without one, as `DuckDB` gives, or by having no `GetInfo`. A `GetInfo`
+    /// that fails otherwise, or a reply that cannot be read, leaves the driver unknown, and the
+    /// connection is refused.
+    #[test]
+    fn a_driver_is_another_than_postgres_only_when_it_says_so() {
+        use arrow::array::{RecordBatchIterator, StringArray, UInt32Array};
+        use arrow::datatypes::{Field, Schema};
+
+        let reader = |batches: Vec<RecordBatch>, schema: arrow::datatypes::SchemaRef| {
+            Ok(Box::new(RecordBatchIterator::new(
+                batches.into_iter().map(Ok),
+                schema,
+            )) as Box<dyn RecordBatchReader + Send>)
+        };
+        let failed = |status| {
+            Err(adbc_core::error::Error::with_message_and_status(
+                "no", status,
+            ))
+        };
+
+        assert_eq!(
+            reported_driver_name(failed(Status::NotImplemented)).expect("no GetInfo"),
+            None
+        );
+        let err = reported_driver_name(failed(Status::Internal)).expect_err("GetInfo failed");
+        assert_eq!(err.status, Status::Internal);
+
+        let info = adbc_core::schemas::GET_INFO_SCHEMA.clone();
+        assert_eq!(
+            reported_driver_name(reader(Vec::new(), Arc::clone(&info))).expect("an empty reply"),
+            None
+        );
+
+        // A reply whose columns are not a code and a union of values.
+        let flat = Arc::new(Schema::new(vec![
+            Field::new("info_name", DataType::UInt32, false),
+            Field::new("info_value", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&flat),
+            vec![
+                Arc::new(UInt32Array::from(vec![ADBC_INFO_DRIVER_NAME])),
+                Arc::new(StringArray::from(vec![POSTGRES_DRIVER_NAME])),
+            ],
+        )
+        .expect("a batch");
+        let err = reported_driver_name(reader(vec![batch], flat)).expect_err("unreadable");
+        assert!(
+            err.message.contains("not a code and a union of values"),
+            "{}",
+            err.message
+        );
+
+        // `DuckDB` leaves the name out of its reply.
+        if let Ok(db) = try_get_db() {
+            let pool = AdbcConnectionPoolBuilder::new(db)
+                .with_max_size(Some(1))
+                .build()
+                .expect("a DuckDB pool");
+            let conn = pool
+                .pool
+                .get()
+                .expect("a DuckDB connection, which is not refused");
+            assert_eq!(driver_name(&*conn).expect("a reply"), None);
+        } else {
+            eprintln!("Skipping the DuckDB reply: the DuckDB ADBC driver was not found");
+        }
     }
 
     /// A pool of the `PostgreSQL` driver on a database whose sessions default to another zone:
