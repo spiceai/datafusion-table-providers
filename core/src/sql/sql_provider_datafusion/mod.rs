@@ -349,6 +349,12 @@ impl<T, P> SqlTable<T, P> {
         self.function_support.clone()
     }
 
+    /// See [`Self::with_zoned_timestamps`].
+    #[cfg(feature = "adbc")]
+    pub(crate) fn zoned_timestamps(&self) -> Option<ZonedTimestamps> {
+        self.zoned_timestamps.clone()
+    }
+
     /// Returns a cloneable Arc of the dialect for passing to SqlExec.
     pub fn dialect_arc(&self) -> Arc<dyn Dialect + Send + Sync> {
         match &self.dialect {

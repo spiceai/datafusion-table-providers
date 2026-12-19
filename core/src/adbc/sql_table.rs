@@ -12,6 +12,7 @@
 
 use crate::sql::db_connection_pool::DbConnectionPool;
 use crate::util::supported_functions::FunctionSupport;
+use crate::util::zoned_timestamps::ZonedTimestamps;
 #[cfg(feature = "adbc-federation")]
 use datafusion::optimizer::OptimizerRule;
 
@@ -83,6 +84,19 @@ impl<T, P> AdbcDBTable<T, P> {
         }
     }
 
+    /// Sends the engine only the timestamps in a named zone that `zoned_timestamps` allows,
+    /// in the form it gives them, as [`SqlTable::with_zoned_timestamps`] does. `None`, the
+    /// default, sends every one as the dialect writes it.
+    ///
+    /// The rule answers as `DataFusion` does only on a connection whose session is in UTC,
+    /// such as one from a pool built with
+    /// [`AdbcConnectionPoolBuilder::with_session_statements`](crate::sql::db_connection_pool::adbcpool::AdbcConnectionPoolBuilder::with_session_statements).
+    #[must_use]
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+        self.base_table = self.base_table.with_zoned_timestamps(zoned_timestamps);
+        self
+    }
+
     fn create_physical_plan(
         &self,
         projection: Option<&Vec<usize>>,
@@ -96,6 +110,7 @@ impl<T, P> AdbcDBTable<T, P> {
             sql,
             self.base_table.dialect_arc(),
             self.base_table.function_support(),
+            self.base_table.zoned_timestamps(),
         )?))
     }
 }
@@ -153,9 +168,11 @@ impl<T, P> AdbcSqlExec<T, P> {
         sql: String,
         dialect: Arc<dyn Dialect + Send + Sync>,
         function_support: Option<FunctionSupport>,
+        zoned_timestamps: Option<ZonedTimestamps>,
     ) -> DataFusionResult<Self> {
         let base_exec = SqlExec::new(projection, schema, pool, sql, dialect)?
-            .with_function_support(function_support);
+            .with_function_support(function_support)
+            .with_zoned_timestamps(zoned_timestamps);
         Ok(Self { base_exec })
     }
 
@@ -309,5 +326,114 @@ impl<T: 'static, P: 'static> ExecutionPlan for AdbcSqlExec<T, P> {
 
         let stream = futures::stream::once(fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::common::TableReference;
+    use datafusion::datasource::TableProvider;
+    use datafusion::logical_expr::{cast, col, lit, TableProviderFilterPushDown};
+    use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+
+    use super::AdbcDBTable;
+    use crate::sql::db_connection_pool::{
+        dbconnection::DbConnection, DbConnectionPool, JoinPushDown,
+    };
+    use crate::util::zoned_timestamps::ZonedTimestamps;
+
+    struct MockConn {}
+
+    impl DbConnection<(), &'static dyn ToString> for MockConn {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct MockDBPool {}
+
+    #[async_trait]
+    impl DbConnectionPool<(), &'static dyn ToString> for MockDBPool {
+        async fn connect(
+            &self,
+        ) -> Result<Box<dyn DbConnection<(), &'static dyn ToString>>, Box<dyn Error + Send + Sync>>
+        {
+            Ok(Box::new(MockConn {}))
+        }
+
+        fn join_push_down(&self) -> JoinPushDown {
+            JoinPushDown::Disallow
+        }
+    }
+
+    /// An ADBC table to `PostgreSQL` sends a time in a named zone, and text with an offset,
+    /// as the `PostgreSQL` table does once it has the rule of its zoned timestamps, in a scan
+    /// and in a federated plan. Without the rule it sends both as the dialect writes them.
+    #[test]
+    fn an_adbc_table_sends_zoned_times_as_the_postgres_table_does() {
+        let timestamp =
+            |zone: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, zone.map(Arc::from));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", timestamp(Some("UTC")), true),
+            Field::new("nts", timestamp(None), true),
+        ]));
+        let pool = Arc::new(MockDBPool {})
+            as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+        let table = |zoned: Option<ZonedTimestamps>| {
+            AdbcDBTable::new_with_schema(
+                &pool,
+                Arc::clone(&schema),
+                TableReference::bare("users"),
+                Some(Arc::new(PostgreSqlDialect {})),
+                #[cfg(feature = "adbc-federation")]
+                None,
+                #[cfg(feature = "adbc-federation")]
+                vec![],
+            )
+            .with_zoned_timestamps(zoned)
+        };
+        let postgres = table(Some(ZonedTimestamps::postgres()));
+        let unruled = table(None);
+
+        let zoned = cast(col("users.ts"), timestamp(Some("Asia/Seoul"))).gt_eq(lit("2026-12-05"));
+        let with_offset = col("users.nts").lt(lit("2026-12-05T00:00:00+09:00"));
+        for (table, filter, expected) in [
+            (
+                &postgres,
+                &zoned,
+                "\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (&postgres, &with_offset, "\"nts\" < '2026-12-04 15:00:00'"),
+            (
+                &unruled,
+                &with_offset,
+                "\"nts\" < '2026-12-05T00:00:00+09:00'",
+            ),
+        ] {
+            let support = table.supports_filters_pushdown(&[filter]).expect("support");
+            assert_eq!(support, [TableProviderFilterPushDown::Exact], "{filter}");
+            let sql = table
+                .base_table
+                .scan_to_sql(None, std::slice::from_ref(filter), None)
+                .expect("a filter that is supported");
+            assert!(sql.contains(expected), "{filter}: {sql}");
+        }
+
+        #[cfg(feature = "adbc-federation")]
+        {
+            use datafusion_federation::sql::SQLExecutor;
+            assert_eq!(postgres.pre_federation_optimizer_rules().len(), 1);
+            assert!(unruled.pre_federation_optimizer_rules().is_empty());
+        }
     }
 }

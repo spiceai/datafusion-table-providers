@@ -10,10 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use adbc_core::{Connection, Database};
+use adbc_core::{Connection, Database, Statement};
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-use r2d2_adbc::AdbcConnectionManager;
+use r2d2_adbc::{AdbcConnectionManager, AdbcError};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use snafu::{prelude::*, ResultExt};
@@ -52,6 +52,40 @@ where
     max_size: Option<u32>,
     min_idle: Option<u32>,
     join_push_down: JoinPushDown,
+    session_statements: Vec<String>,
+}
+
+/// Statements each connection runs once, when the pool opens it, before the pool hands it
+/// out. A statement that fails fails the connection, so no connection is used without them.
+#[derive(Debug)]
+struct SessionStatements(Arc<[String]>);
+
+impl<C> r2d2::CustomizeConnection<C, AdbcError> for SessionStatements
+where
+    C: Connection + Send + 'static,
+{
+    fn on_acquire(&self, conn: &mut C) -> std::result::Result<(), AdbcError> {
+        for sql in self.0.iter() {
+            run_session_statement(conn, sql).map_err(|source| {
+                AdbcError(adbc_core::error::Error {
+                    message: format!(
+                        "the connection could not run `{sql}`, which every connection of this \
+                         pool runs first: {}",
+                        source.message
+                    ),
+                    ..source
+                })
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn run_session_statement<C: Connection>(conn: &mut C, sql: &str) -> adbc_core::error::Result<()> {
+    let mut statement = conn.new_statement()?;
+    statement.set_sql_query(sql)?;
+    statement.execute_update()?;
+    Ok(())
 }
 
 pub fn hash_db_options(
@@ -88,7 +122,19 @@ where
             max_size: None,
             min_idle: None,
             join_push_down: JoinPushDown::Disallow,
+            session_statements: Vec::new(),
         }
+    }
+
+    /// Statements every connection runs once, when the pool opens it and before anything
+    /// else uses it, such as `SET timezone TO 'UTC'`. A connection whose statement fails is
+    /// not handed out: the pool reports the failure, with the statement, when it gives up.
+    pub fn with_session_statements<I: IntoIterator<Item = String>>(
+        mut self,
+        statements: I,
+    ) -> Self {
+        self.session_statements.extend(statements);
+        self
     }
 
     pub fn with_conn_options<I: IntoIterator<Item = (String, String)>>(
@@ -127,6 +173,10 @@ where
         }
         if self.min_idle.is_some() {
             pool_builder = pool_builder.min_idle(self.min_idle);
+        }
+        if !self.session_statements.is_empty() {
+            pool_builder = pool_builder
+                .connection_customizer(Box::new(SessionStatements(self.session_statements.into())));
         }
 
         // let opts = ;
@@ -259,6 +309,84 @@ mod test {
             OptionDatabase::Other("path".to_string()),
             ":memory:".into(),
         )])
+    }
+
+    fn try_get_sqlite() -> Result<ManagedDatabase, adbc_core::error::Error> {
+        let mut driver = ManagedDriver::load_from_name(
+            "sqlite",
+            None,
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        )?;
+        driver.new_database()
+    }
+
+    /// Each connection runs the pool's session statements before it is handed out, and a
+    /// statement that fails names itself in the error. `case_sensitive_like` is a setting of
+    /// the connection, so it shows on the one the pool hands out only if the pool ran it there.
+    #[tokio::test]
+    async fn a_connection_runs_the_session_statements_first() {
+        let db = match try_get_sqlite() {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!(
+                    "Skipping a_connection_runs_the_session_statements_first because the SQLite ADBC driver was not found: {err}"
+                );
+                return;
+            }
+        };
+        let pool = AdbcConnectionPoolBuilder::new(db)
+            .with_session_statements(["PRAGMA case_sensitive_like = ON".to_string()])
+            .with_max_size(Some(2))
+            .build()
+            .expect("ADBC Connection pool to be created");
+        for _ in 0..2 {
+            let conn = pool
+                .connect()
+                .await
+                .expect("ADBC Connection should be established");
+            let conn = conn
+                .as_sync()
+                .expect("ADBC Connection should be synchronous");
+            let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(
+                conn.query_arrow("SELECT 'a' LIKE 'A' AS folds", &[], None)
+                    .expect("Query should succeed"),
+            )
+            .await
+            .expect("Rows should be read");
+            let folds = arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format")
+                .to_string();
+            assert!(
+                folds.contains("| 0     |"),
+                "LIKE still folds case:\n{folds}"
+            );
+        }
+
+        let mut driver = ManagedDriver::load_from_name(
+            "sqlite",
+            None,
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        )
+        .expect("the driver loaded above");
+        let mut conn = driver
+            .new_database()
+            .expect("database")
+            .new_connection()
+            .expect("connection");
+        let failing = SessionStatements(vec!["SELECT * FROM no_such_table".to_string()].into());
+        let err = r2d2::CustomizeConnection::on_acquire(&failing, &mut conn)
+            .expect_err("a failing session statement fails the connection");
+        assert!(
+            err.0
+                .message
+                .contains("the connection could not run `SELECT * FROM no_such_table`"),
+            "{}",
+            err.0.message
+        );
     }
 
     #[tokio::test]
