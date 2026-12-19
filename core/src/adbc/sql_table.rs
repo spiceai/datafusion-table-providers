@@ -65,10 +65,11 @@ impl<T, P> AdbcDBTable<T, P> {
     /// so take it from the pool that runs its sessions so:
     /// [`ADBCPool::zoned_timestamps`](crate::sql::db_connection_pool::adbcpool::ADBCPool::zoned_timestamps).
     ///
-    /// The rule writes `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a
-    /// table given the rule and no `dialect` writes in the `PostgreSQL` dialect, as the
-    /// `PostgreSQL` table does. A table without the rule and without a `dialect` writes in
-    /// `DataFusion`'s default dialect.
+    /// The rule of a `PostgreSQL` server ([`ZonedTimestamps::is_postgres`]) writes
+    /// `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a table given that
+    /// rule and no `dialect` writes in the `PostgreSQL` dialect, as the `PostgreSQL` table
+    /// does. Any other table without a `dialect`, such as one on a server that only speaks
+    /// `PostgreSQL`'s protocol, writes in `DataFusion`'s default dialect.
     pub fn new_with_schema(
         pool: &Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         schema: impl Into<SchemaRef>,
@@ -85,6 +86,7 @@ impl<T, P> AdbcDBTable<T, P> {
         let dialect = dialect.or_else(|| {
             zoned_timestamps
                 .as_ref()
+                .filter(|rule| rule.is_postgres())
                 .map(|_| Arc::new(PostgreSqlDialect {}) as Arc<dyn Dialect + Send + Sync>)
         });
         if let Some(d) = dialect {
@@ -512,14 +514,32 @@ mod tests {
             Some(Arc::new(PostgreSqlDialect {})),
             Some(ZonedTimestamps::postgres()),
         );
-        let neither = table(None, None);
-        assert!(
-            !neither
-                .base_table
-                .dialect_arc()
-                .use_array_keyword_for_array_literals(),
-            "a table without the rule keeps the default dialect"
-        );
+        // A table without the rule, or with the rule of a server that only speaks
+        // PostgreSQL's protocol, keeps the default dialect.
+        for (name, zoned) in [
+            ("no rule", None),
+            ("the default rule", Some(ZonedTimestamps::default())),
+            (
+                "CockroachDB's rule",
+                Some(ZonedTimestamps::for_server(
+                    "CockroachDB CCL v23.1.11 (x86_64-pc-linux-gnu, built 2023/09/27 01:53:43, go1.19.10)",
+                )),
+            ),
+            (
+                "Redshift's rule",
+                Some(ZonedTimestamps::for_server(
+                    "PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2 20041017 (Red Hat 3.4.2-6.fc3), Redshift 1.0.77467",
+                )),
+            ),
+        ] {
+            assert!(
+                !table(None, zoned)
+                    .base_table
+                    .dialect_arc()
+                    .use_array_keyword_for_array_literals(),
+                "{name}"
+            );
+        }
 
         let hour_in_new_york = date_part(
             lit("hour"),
