@@ -88,11 +88,14 @@ impl<T, P> AdbcDBTable<T, P> {
     /// in the form it gives them, as [`SqlTable::with_zoned_timestamps`] does. `None`, the
     /// default, sends every one as the dialect writes it.
     ///
-    /// The rule answers as `DataFusion` does only on a connection whose session is in UTC,
-    /// such as one from a pool built with
-    /// [`AdbcConnectionPoolBuilder::with_session_statements`](crate::sql::db_connection_pool::adbcpool::AdbcConnectionPoolBuilder::with_session_statements).
+    /// The rule answers as `DataFusion` does only on a connection whose session is in UTC, so
+    /// it comes from the pool that runs its sessions so:
+    /// [`ADBCPool::zoned_timestamps`](crate::sql::db_connection_pool::adbcpool::ADBCPool::zoned_timestamps).
     #[must_use]
-    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
+    pub(crate) fn with_zoned_timestamps(
+        mut self,
+        zoned_timestamps: Option<ZonedTimestamps>,
+    ) -> Self {
         self.base_table = self.base_table.with_zoned_timestamps(zoned_timestamps);
         self
     }
@@ -429,11 +432,43 @@ mod tests {
             assert!(sql.contains(expected), "{filter}: {sql}");
         }
 
+        // The federated plan: the table's pre-federation rules rewrite it, the table accepts
+        // the rewritten plan, and the SQL it would send carries the instant, not the zone.
         #[cfg(feature = "adbc-federation")]
-        {
+        for (zoned_timestamps, expected) in [
+            (
+                Some(ZonedTimestamps::postgres()),
+                "\"users\".\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                None,
+                "\"users\".\"ts\" AT TIME ZONE 'Asia/Seoul' >= '2026-12-05'",
+            ),
+        ] {
+            use datafusion::datasource::provider_as_source;
+            use datafusion::logical_expr::LogicalPlanBuilder;
+            use datafusion::optimizer::{Optimizer, OptimizerContext};
+            use datafusion::sql::unparser::Unparser;
             use datafusion_federation::sql::SQLExecutor;
-            assert_eq!(postgres.pre_federation_optimizer_rules().len(), 1);
-            assert!(unruled.pre_federation_optimizer_rules().is_empty());
+
+            let table = Arc::new(table(zoned_timestamps));
+            let plan = LogicalPlanBuilder::scan(
+                "users",
+                provider_as_source(Arc::clone(&table) as Arc<dyn TableProvider>),
+                None,
+            )
+            .and_then(|plan| plan.filter(zoned.clone()))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("plan the scan");
+            let plan = Optimizer::with_rules(table.pre_federation_optimizer_rules())
+                .optimize(plan, &OptimizerContext::new(), |_, _| {})
+                .expect("rewrite the plan");
+            assert!(table.can_execute_plan(&plan), "{plan}");
+            let sql = Unparser::new(&PostgreSqlDialect {})
+                .plan_to_sql(&plan)
+                .expect("unparse the plan")
+                .to_string();
+            assert!(sql.contains(expected), "{sql}");
         }
     }
 }

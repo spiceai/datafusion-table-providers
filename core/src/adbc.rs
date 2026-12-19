@@ -23,7 +23,6 @@ use crate::{
 
 #[cfg(feature = "adbc-federation")]
 use crate::util::supported_functions::FunctionSupport;
-use crate::util::zoned_timestamps::ZonedTimestamps;
 use adbc_core::{Connection, Database};
 use arrow::array::RecordBatch;
 #[cfg(feature = "adbc-federation")]
@@ -83,7 +82,6 @@ where
     <D::ConnectionType as Connection>::StatementType: CancellableStatement,
 {
     pool: Arc<ADBCPool<D>>,
-    zoned_timestamps: Option<ZonedTimestamps>,
     #[cfg(feature = "adbc-federation")]
     federation_enabled: bool,
     #[cfg(feature = "adbc-federation")]
@@ -102,7 +100,6 @@ where
     pub fn new(pool: Arc<ADBCPool<D>>) -> Self {
         Self {
             pool,
-            zoned_timestamps: None,
             #[cfg(feature = "adbc-federation")]
             federation_enabled: true, // enabled by default when the feature is available
             #[cfg(feature = "adbc-federation")]
@@ -110,15 +107,6 @@ where
             #[cfg(feature = "adbc-federation")]
             pre_federation_optimizer_rules: vec![],
         }
-    }
-
-    /// The timestamps in a named zone that each table sends its engine; see
-    /// [`AdbcDBTable::with_zoned_timestamps`]. `None`, the default, sends every one as the
-    /// dialect writes it.
-    #[must_use]
-    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
-        self.zoned_timestamps = zoned_timestamps;
-        self
     }
 
     #[cfg(feature = "adbc-federation")]
@@ -185,7 +173,8 @@ where
                 #[cfg(feature = "adbc-federation")]
                 self.pre_federation_optimizer_rules.clone(),
             )
-            .with_zoned_timestamps(self.zoned_timestamps.clone()),
+            // The rule comes with the pool that runs its sessions in UTC, which the rule needs.
+            .with_zoned_timestamps(self.pool.zoned_timestamps()),
         );
 
         #[cfg(feature = "adbc-federation")]

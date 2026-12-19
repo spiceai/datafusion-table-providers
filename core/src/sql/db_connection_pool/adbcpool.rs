@@ -11,7 +11,9 @@
 // limitations under the License.
 
 use adbc_core::{Connection, Database, Statement};
-use arrow::array::RecordBatch;
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchReader};
+use arrow::compute::cast;
+use arrow::datatypes::DataType;
 use async_trait::async_trait;
 use r2d2_adbc::{AdbcConnectionManager, AdbcError};
 use secrecy::{ExposeSecret, SecretString};
@@ -26,6 +28,7 @@ use crate::sql::db_connection_pool::dbconnection::{
 };
 
 use super::{runtime::run_async_with_tokio, DbConnectionPool, JoinPushDown, Result};
+use crate::util::zoned_timestamps::ZonedTimestamps;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -39,7 +42,25 @@ pub enum Error {
         "ADBC connection failed.\n{source}\nAdjust the connection pool parameters or sufficient capacity."
     ))]
     ConnectionPoolError { source: r2d2::Error },
+
+    #[snafu(display(
+        "The PostgreSQL session runs in the time zone '{time_zone}' after `{SET_SESSION_TIME_ZONE}`. \
+         Times are sent only to a session in UTC, so that the server answers as DataFusion computes. \
+         Check that the server, or a proxy in front of it, keeps the time zone a session sets."
+    ))]
+    PostgresSessionNotUtc { time_zone: String },
 }
+
+/// The statement every connection of a pool built with
+/// [`AdbcConnectionPoolBuilder::with_postgres_session`] runs first; the `PostgreSQL` pool runs
+/// the same one. `DataFusion` evaluates `date_trunc`, `extract` and casts on a timestamp in UTC,
+/// and the server evaluates them in the session time zone.
+pub const SET_SESSION_TIME_ZONE: &str = "SET timezone TO 'UTC'";
+
+/// The server's version and the session's time zone, in one round trip. Schema-qualified, so
+/// a `version()` or `current_setting()` in the `search_path` cannot answer.
+const POSTGRES_SERVER_SQL: &str =
+    "SELECT pg_catalog.version(), pg_catalog.current_setting('TimeZone')";
 
 pub struct AdbcConnectionPoolBuilder<D>
 where
@@ -53,6 +74,7 @@ where
     min_idle: Option<u32>,
     join_push_down: JoinPushDown,
     session_statements: Vec<String>,
+    postgres_session: bool,
 }
 
 /// Statements each connection runs once, when the pool opens it, before the pool hands it
@@ -123,13 +145,29 @@ where
             min_idle: None,
             join_push_down: JoinPushDown::Disallow,
             session_statements: Vec::new(),
+            postgres_session: false,
         }
     }
 
+    /// For a driver that reaches `PostgreSQL`: every connection runs
+    /// [`SET_SESSION_TIME_ZONE`] when the pool opens it, and the pool's tables send a time in
+    /// a named zone by the rule of the server's version, as the `PostgreSQL` pool's tables do
+    /// (see [`ADBCPool::zoned_timestamps`]).
+    ///
+    /// A connection that cannot run the statement is not handed out, and `build` fails when the
+    /// session is not in UTC after it. A server that does not report its version gets
+    /// [`ZonedTimestamps::default`]: no time in a named zone is sent to it.
+    pub fn with_postgres_session(mut self) -> Self {
+        self.postgres_session = true;
+        self
+    }
+
     /// Statements every connection runs once, when the pool opens it and before anything
-    /// else uses it, such as `SET timezone TO 'UTC'`. A connection whose statement fails is
-    /// not handed out: the pool reports the failure, with the statement, when it gives up.
-    pub fn with_session_statements<I: IntoIterator<Item = String>>(
+    /// else uses it. A connection whose statement fails is not handed out: the pool reports
+    /// the failure, with the statement, when it gives up. Tests run the mechanism of
+    /// [`Self::with_postgres_session`] on an engine other than `PostgreSQL` through this.
+    #[cfg(test)]
+    pub(crate) fn with_session_statements<I: IntoIterator<Item = String>>(
         mut self,
         statements: I,
     ) -> Self {
@@ -174,9 +212,13 @@ where
         if self.min_idle.is_some() {
             pool_builder = pool_builder.min_idle(self.min_idle);
         }
-        if !self.session_statements.is_empty() {
+        let mut session_statements = self.session_statements;
+        if self.postgres_session {
+            session_statements.insert(0, SET_SESSION_TIME_ZONE.to_string());
+        }
+        if !session_statements.is_empty() {
             pool_builder = pool_builder
-                .connection_customizer(Box::new(SessionStatements(self.session_statements.into())));
+                .connection_customizer(Box::new(SessionStatements(session_statements.into())));
         }
 
         // let opts = ;
@@ -188,11 +230,70 @@ where
             manager = AdbcConnectionManager::new(database);
         }
         let pool = Arc::new(pool_builder.build(manager).context(ConnectionPoolSnafu)?);
+        let zoned_timestamps = if self.postgres_session {
+            let mut conn = pool.get().context(ConnectionPoolSnafu)?;
+            Some(read_zoned_timestamps(&mut *conn, POSTGRES_SERVER_SQL)?)
+        } else {
+            None
+        };
         Ok(ADBCPool {
             pool,
             join_push_down: self.join_push_down,
+            zoned_timestamps,
         })
     }
+}
+
+/// The rule of zoned timestamps for a server that answers `sql` with its version and the
+/// session's time zone. A server that cannot answer gets [`ZonedTimestamps::default`].
+///
+/// # Errors
+///
+/// When the session's time zone is not UTC.
+fn read_zoned_timestamps<C: Connection>(conn: &mut C, sql: &str) -> Result<ZonedTimestamps> {
+    let (version, time_zone) = match query_two_texts(conn, sql) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tracing::debug!("The server reported no version; times in a named zone stay local");
+            return Ok(ZonedTimestamps::default());
+        }
+        Err(e) => {
+            tracing::debug!(
+                "The server did not report its version, so times in a named zone stay local: {e}"
+            );
+            return Ok(ZonedTimestamps::default());
+        }
+    };
+    let utc = time_zone.eq_ignore_ascii_case("UTC") || time_zone.eq_ignore_ascii_case("Etc/UTC");
+    ensure!(utc, PostgresSessionNotUtcSnafu { time_zone });
+    Ok(ZonedTimestamps::for_server(&version))
+}
+
+/// The first two columns of the first row `sql` returns, as text.
+fn query_two_texts<C: Connection>(
+    conn: &mut C,
+    sql: &str,
+) -> std::result::Result<Option<(String, String)>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut statement = conn.new_statement()?;
+    statement.set_sql_query(sql)?;
+    let reader = statement.execute()?;
+    if reader.schema().fields().len() < 2 {
+        return Ok(None);
+    }
+    for batch in reader {
+        let batch = batch?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let text =
+            |column: &ArrayRef| -> std::result::Result<Option<String>, arrow::error::ArrowError> {
+                let column = cast(column, &DataType::Utf8)?;
+                let column = column.as_string::<i32>();
+                Ok((!column.is_null(0)).then(|| column.value(0).to_string()))
+            };
+        return Ok(text(batch.column(0))?.zip(text(batch.column(1))?));
+    }
+    Ok(None)
 }
 
 #[derive(Clone)]
@@ -204,6 +305,7 @@ where
 {
     pool: Arc<r2d2::Pool<AdbcConnectionManager<D>>>,
     join_push_down: JoinPushDown,
+    zoned_timestamps: Option<ZonedTimestamps>,
 }
 
 impl<D> std::fmt::Debug for ADBCPool<D>
@@ -231,6 +333,14 @@ where
             builder
         };
         builder.build()
+    }
+
+    /// The rule of zoned timestamps for the pool's tables: the server's, for a pool built with
+    /// [`AdbcConnectionPoolBuilder::with_postgres_session`], whose sessions run in UTC, and
+    /// `None` for any other pool, whose tables send each time as the dialect writes it.
+    #[must_use]
+    pub fn zoned_timestamps(&self) -> Option<ZonedTimestamps> {
+        self.zoned_timestamps.clone()
     }
 
     pub fn connect_sync(
@@ -341,11 +451,12 @@ mod test {
             .with_max_size(Some(2))
             .build()
             .expect("ADBC Connection pool to be created");
-        for _ in 0..2 {
-            let conn = pool
-                .connect()
-                .await
-                .expect("ADBC Connection should be established");
+        // Both held at once, so they are two connections, and each ran the statement.
+        let connections = [
+            pool.connect().await.expect("a first connection"),
+            pool.connect().await.expect("a second connection"),
+        ];
+        for conn in &connections {
             let conn = conn
                 .as_sync()
                 .expect("ADBC Connection should be synchronous");
@@ -386,6 +497,56 @@ mod test {
                 .contains("the connection could not run `SELECT * FROM no_such_table`"),
             "{}",
             err.0.message
+        );
+    }
+
+    /// The rule a pool to `PostgreSQL` gives its tables follows the version the server reports,
+    /// a session that is not in UTC fails the pool, and a server that reports no version gets
+    /// the rule that sends no time in a named zone. `SQLite` answers the stand-in queries.
+    #[test]
+    fn the_rule_follows_the_server_and_needs_a_session_in_utc() {
+        let Ok(db) = try_get_sqlite() else {
+            eprintln!("Skipping the_rule_follows_the_server_and_needs_a_session_in_utc because the SQLite ADBC driver was not found");
+            return;
+        };
+        let pool = AdbcConnectionPoolBuilder::new(db)
+            .with_max_size(Some(1))
+            .build()
+            .expect("ADBC Connection pool to be created");
+        let mut conn = pool.pool.get().expect("a connection");
+        let postgres_16 = "PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit";
+        let allowed = format!("{:?}", ZonedTimestamps::for_server(postgres_16));
+        let none = format!("{:?}", ZonedTimestamps::default());
+        assert_ne!(allowed, none, "the two rules differ");
+
+        for (time_zone, expected) in [("UTC", &allowed), ("Etc/UTC", &allowed)] {
+            let rule = read_zoned_timestamps(
+                &mut *conn,
+                &format!("SELECT '{postgres_16}', '{time_zone}'"),
+            )
+            .expect("a session in UTC");
+            assert_eq!(&format!("{rule:?}"), expected, "{time_zone}");
+        }
+        let cockroach = "CockroachDB CCL v25.2.32 (aarch64-unknown-linux-gnu, built 2026/12/16 04:47:42, go1.23.12 X:nocoverageredesign)";
+        let rule = read_zoned_timestamps(&mut *conn, &format!("SELECT '{cockroach}', 'UTC'"))
+            .expect("a session in UTC");
+        assert_eq!(format!("{rule:?}"), none);
+
+        let err =
+            read_zoned_timestamps(&mut *conn, &format!("SELECT '{postgres_16}', 'Asia/Seoul'"))
+                .expect_err("a session in Seoul fails the pool");
+        assert!(
+            err.to_string()
+                .contains("runs in the time zone 'Asia/Seoul' after `SET timezone TO 'UTC'`"),
+            "{err}"
+        );
+
+        // `SQLite` has no `pg_catalog.version()`.
+        let rule = read_zoned_timestamps(&mut *conn, POSTGRES_SERVER_SQL).expect("no version");
+        assert_eq!(format!("{rule:?}"), none);
+        assert!(
+            pool.zoned_timestamps().is_none(),
+            "a pool without the session has no rule"
         );
     }
 
