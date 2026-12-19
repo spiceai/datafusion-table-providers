@@ -160,6 +160,8 @@ where
         let pool = Arc::clone(&self.pool);
         let conn = Arc::clone(&pool).connect().await?;
         let schema = get_schema(conn, &table_reference).await?;
+        // The connection above found the pool's rule: the server's, on a session in UTC.
+        let zoned_timestamps = self.pool.zoned_timestamps().await?;
         let dyn_pool: Arc<DynAdbcConnectionPool<D>> = pool;
 
         let table_provider = Arc::new(
@@ -173,8 +175,7 @@ where
                 #[cfg(feature = "adbc-federation")]
                 self.pre_federation_optimizer_rules.clone(),
             )
-            // The rule comes with the pool that runs its sessions in UTC, which the rule needs.
-            .with_zoned_timestamps(self.pool.zoned_timestamps()),
+            .with_zoned_timestamps(zoned_timestamps),
         );
 
         #[cfg(feature = "adbc-federation")]

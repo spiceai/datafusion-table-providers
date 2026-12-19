@@ -89,13 +89,10 @@ impl<T, P> AdbcDBTable<T, P> {
     /// default, sends every one as the dialect writes it.
     ///
     /// The rule answers as `DataFusion` does only on a connection whose session is in UTC, so
-    /// it comes from the pool that runs its sessions so:
+    /// take it from the pool that runs its sessions so:
     /// [`ADBCPool::zoned_timestamps`](crate::sql::db_connection_pool::adbcpool::ADBCPool::zoned_timestamps).
     #[must_use]
-    pub(crate) fn with_zoned_timestamps(
-        mut self,
-        zoned_timestamps: Option<ZonedTimestamps>,
-    ) -> Self {
+    pub fn with_zoned_timestamps(mut self, zoned_timestamps: Option<ZonedTimestamps>) -> Self {
         self.base_table = self.base_table.with_zoned_timestamps(zoned_timestamps);
         self
     }
@@ -382,6 +379,72 @@ mod tests {
     /// An ADBC table to `PostgreSQL` sends a time in a named zone, and text with an offset,
     /// as the `PostgreSQL` table does once it has the rule of its zoned timestamps, in a scan
     /// and in a federated plan. Without the rule it sends both as the dialect writes them.
+    /// The factory gives each table the rule of its pool, which the pool's first connection
+    /// finds. `SQLite` stands in for the server, and the rule is given to the pool before that
+    /// connection; a pool left to find its own gives its tables none.
+    #[tokio::test]
+    async fn a_table_from_the_factory_takes_the_rule_of_its_pool() {
+        use adbc_core::options::AdbcVersion;
+        use adbc_core::{Connection, Database, Driver, Statement, LOAD_FLAG_DEFAULT};
+        use adbc_driver_manager::{ManagedDatabase, ManagedDriver};
+        use datafusion::arrow::array::RecordBatch;
+        use r2d2_adbc::AdbcConnectionManager;
+
+        use crate::adbc::AdbcTableFactory;
+        use crate::sql::db_connection_pool::adbcpool::{ADBCPool, AdbcConnectionPoolBuilder};
+
+        type Table = AdbcDBTable<
+            r2d2::PooledConnection<AdbcConnectionManager<ManagedDatabase>>,
+            RecordBatch,
+        >;
+
+        let Ok(mut driver) = ManagedDriver::load_from_name(
+            "sqlite",
+            None,
+            AdbcVersion::V110,
+            LOAD_FLAG_DEFAULT,
+            None,
+        ) else {
+            eprintln!("Skipping a_table_from_the_factory_takes_the_rule_of_its_pool because the SQLite ADBC driver was not found");
+            return;
+        };
+        let rule_of = |pool: Arc<ADBCPool<ManagedDatabase>>| async move {
+            let factory = AdbcTableFactory::new(pool).with_federation_enabled(false);
+            let provider = factory
+                .table_provider(TableReference::bare("t"), None)
+                .await
+                .expect("a table");
+            let table = provider
+                .downcast_ref::<Table>()
+                .expect("an ADBC table, without federation");
+            table
+                .base_table
+                .zoned_timestamps()
+                .map(|rule| format!("{rule:?}"))
+        };
+        for assumed in [Some(ZonedTimestamps::postgres()), None] {
+            let db = driver.new_database().expect("a database");
+            let mut conn = db.new_connection().expect("a connection");
+            let mut statement = conn.new_statement().expect("a statement");
+            statement
+                .set_sql_query("CREATE TABLE IF NOT EXISTS t (id INTEGER)")
+                .expect("SQL");
+            statement.execute_update().expect("the table");
+            let pool = Arc::new(
+                AdbcConnectionPoolBuilder::new(db)
+                    .with_max_size(Some(1))
+                    .with_min_idle(Some(0))
+                    .build()
+                    .expect("a pool"),
+            );
+            let expected = assumed.as_ref().map(|rule| format!("{rule:?}"));
+            if assumed.is_some() {
+                pool.assume_zoned_timestamps(assumed);
+            }
+            assert_eq!(rule_of(pool).await, expected);
+        }
+    }
+
     #[test]
     fn an_adbc_table_sends_zoned_times_as_the_postgres_table_does() {
         let timestamp =
