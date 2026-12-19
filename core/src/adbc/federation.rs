@@ -26,6 +26,7 @@ use snafu::ResultExt;
 use std::sync::Arc;
 
 use super::sql_table::AdbcDBTable;
+use crate::util::zoned_timestamps::ZonedTimestamps;
 use datafusion::{
     common::TableReference,
     datasource::TableProvider,
@@ -77,8 +78,17 @@ impl<T, P> SQLExecutor for AdbcDBTable<T, P> {
         self.base_table.can_execute_plan(plan)
     }
 
+    /// The table's own rules, then the rule of its zoned timestamps, which
+    /// [`Self::can_execute_plan`] expects to have run last.
     fn pre_federation_optimizer_rules(&self) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-        self.pre_federation_optimizer_rules.clone()
+        let mut rules = self.pre_federation_optimizer_rules.clone();
+        rules.extend(
+            self.base_table
+                .zoned_timestamps()
+                .iter()
+                .map(ZonedTimestamps::optimizer_rule),
+        );
+        rules
     }
 
     fn execute(
