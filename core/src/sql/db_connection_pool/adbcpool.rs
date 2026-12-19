@@ -148,8 +148,7 @@ fn driver_name<C: Connection>(conn: &C) -> adbc_core::error::Result<Option<Strin
 }
 
 /// The driver name in a reply to `GetInfo`. `None` when the driver has no `GetInfo` or leaves
-/// the name out of its reply (`DuckDB` does both for some codes): the `PostgreSQL` driver
-/// always reports its name.
+/// the name out of its reply: the `PostgreSQL` driver always reports its name.
 ///
 /// # Errors
 ///
@@ -196,7 +195,8 @@ fn reported_driver_name(
             let value = values.value(row);
             return match value.as_string_opt::<i32>() {
                 Some(name) if !name.is_null(0) => Ok(Some(name.value(0).to_string())),
-                _ => Err(unreadable(format!(
+                Some(_) => Err(unreadable("gives the driver's name as null".to_string())),
+                None => Err(unreadable(format!(
                     "gives the driver's name as {}, not as text",
                     value.data_type()
                 ))),
@@ -568,6 +568,17 @@ mod test {
         driver.new_database()
     }
 
+    /// Skips a check whose driver or server this machine does not have, except in CI, whose
+    /// test job provides each of them (`.github/workflows/pr.yaml`): there a missing one fails
+    /// the test rather than letting it pass without running.
+    fn skip_outside_ci(reason: &str) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{reason}, which CI must provide (.github/workflows/pr.yaml)"
+        );
+        eprintln!("Skipping: {reason}");
+    }
+
     /// Each connection runs the pool's session statements before it is handed out, and a
     /// statement that fails names itself in the error. `case_sensitive_like` is a setting of
     /// the connection, so it shows on the one the pool hands out only if the pool ran it there.
@@ -576,9 +587,9 @@ mod test {
         let db = match try_get_sqlite() {
             Ok(db) => db,
             Err(err) => {
-                eprintln!(
-                    "Skipping a_connection_runs_the_session_statements_first because the SQLite ADBC driver was not found: {err}"
-                );
+                skip_outside_ci(&format!(
+                    "a_connection_runs_the_session_statements_first needs the SQLite ADBC driver: {err}"
+                ));
                 return;
             }
         };
@@ -644,7 +655,9 @@ mod test {
     #[tokio::test]
     async fn a_pool_knows_its_driver_by_the_name_the_driver_reports() {
         let Ok(db) = try_get_sqlite() else {
-            eprintln!("Skipping a_pool_knows_its_driver_by_the_name_the_driver_reports because the SQLite ADBC driver was not found");
+            skip_outside_ci(
+                "a_pool_knows_its_driver_by_the_name_the_driver_reports needs the SQLite ADBC driver",
+            );
             return;
         };
         let pool = AdbcConnectionPoolBuilder::new(db)
@@ -686,12 +699,15 @@ mod test {
     }
 
     /// A driver counts as another than the `PostgreSQL` one only when it says so: by another
-    /// name, by a reply without one, as `DuckDB` gives, or by having no `GetInfo`. A `GetInfo`
-    /// that fails otherwise, or a reply that cannot be read, leaves the driver unknown, and the
-    /// connection is refused.
+    /// name, by a reply without one, or by having no `GetInfo`. A `GetInfo` that fails
+    /// otherwise, or a reply that cannot be read, leaves the driver unknown, and the connection
+    /// is refused.
     #[test]
     fn a_driver_is_another_than_postgres_only_when_it_says_so() {
-        use arrow::array::{RecordBatchIterator, StringArray, UInt32Array};
+        use arrow::array::{
+            new_empty_array, Int64Array, RecordBatchIterator, StringArray, UInt32Array,
+        };
+        use arrow::buffer::ScalarBuffer;
         use arrow::datatypes::{Field, Schema};
 
         let reader = |batches: Vec<RecordBatch>, schema: arrow::datatypes::SchemaRef| {
@@ -739,19 +755,106 @@ mod test {
             err.message
         );
 
-        // `DuckDB` leaves the name out of its reply.
-        if let Ok(db) = try_get_db() {
-            let pool = AdbcConnectionPoolBuilder::new(db)
-                .with_max_size(Some(1))
-                .build()
-                .expect("a DuckDB pool");
-            let conn = pool
-                .pool
-                .get()
-                .expect("a DuckDB connection, which is not refused");
-            assert_eq!(driver_name(&*conn).expect("a reply"), None);
-        } else {
-            eprintln!("Skipping the DuckDB reply: the DuckDB ADBC driver was not found");
+        // Replies in the schema of `GetInfo`: each row a code and a text or a number.
+        enum Value {
+            Text(Option<&'static str>),
+            Number(i64),
+        }
+        let reply = |rows: Vec<(u32, Value)>| {
+            let fields = match info.field(1).data_type() {
+                DataType::Union(fields, _) => fields.clone(),
+                other => panic!("GetInfo's values are a union, not {other}"),
+            };
+            let (mut type_ids, mut offsets, mut texts, mut numbers) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (_, value) in &rows {
+                match value {
+                    Value::Text(text) => {
+                        type_ids.push(0_i8);
+                        offsets.push(i32::try_from(texts.len()).expect("few rows"));
+                        texts.push(*text);
+                    }
+                    Value::Number(number) => {
+                        type_ids.push(2_i8);
+                        offsets.push(i32::try_from(numbers.len()).expect("few rows"));
+                        numbers.push(*number);
+                    }
+                }
+            }
+            let children: Vec<ArrayRef> = fields
+                .iter()
+                .map(|(type_id, field)| match type_id {
+                    0 => Arc::new(StringArray::from(texts.clone())) as ArrayRef,
+                    2 => Arc::new(Int64Array::from(numbers.clone())) as ArrayRef,
+                    _ => new_empty_array(field.data_type()),
+                })
+                .collect();
+            let values = UnionArray::try_new(
+                fields,
+                ScalarBuffer::from(type_ids),
+                Some(ScalarBuffer::from(offsets)),
+                children,
+            )
+            .expect("a union of values");
+            let codes = UInt32Array::from(rows.iter().map(|(code, _)| *code).collect::<Vec<_>>());
+            let batch =
+                RecordBatch::try_new(Arc::clone(&info), vec![Arc::new(codes), Arc::new(values)])
+                    .expect("a reply");
+            reader(vec![batch], Arc::clone(&info))
+        };
+        let vendor_name = 0;
+        assert_eq!(
+            reported_driver_name(reply(vec![(vendor_name, Value::Text(Some("PostgreSQL")))]))
+                .expect("a reply without the driver's name"),
+            None
+        );
+        assert_eq!(
+            reported_driver_name(reply(vec![
+                (vendor_name, Value::Text(Some("PostgreSQL"))),
+                (
+                    ADBC_INFO_DRIVER_NAME,
+                    Value::Text(Some(POSTGRES_DRIVER_NAME))
+                ),
+            ]))
+            .expect("a reply with the driver's name")
+            .as_deref(),
+            Some(POSTGRES_DRIVER_NAME)
+        );
+        for (value, expected) in [
+            (
+                Value::Number(1),
+                "gives the driver's name as Int64, not as text",
+            ),
+            (Value::Text(None), "gives the driver's name as null"),
+        ] {
+            let err = reported_driver_name(reply(vec![(ADBC_INFO_DRIVER_NAME, value)]))
+                .expect_err("a name that is not text");
+            assert!(err.message.contains(expected), "{}", err.message);
+        }
+
+        // A live driver other than the `PostgreSQL` one: the pool hands its connection out
+        // and gives its tables no rule, whether or not the driver reports a name.
+        match try_get_db() {
+            Ok(db) => {
+                let pool = AdbcConnectionPoolBuilder::new(db)
+                    .with_max_size(Some(1))
+                    .build()
+                    .expect("a DuckDB pool");
+                let conn = pool
+                    .pool
+                    .get()
+                    .expect("a DuckDB connection, which is not refused");
+                let name = driver_name(&*conn).expect("a reply");
+                assert_ne!(name.as_deref(), Some(POSTGRES_DRIVER_NAME));
+                assert!(
+                    matches!(pool.zoned_timestamps.get(), Some(None)),
+                    "DuckDB ({name:?}) gives its tables no rule"
+                );
+            }
+            Err(err) => skip_outside_ci(&format!(
+                "the DuckDB part of a_driver_is_another_than_postgres_only_when_it_says_so needs \
+                 the DuckDB ADBC driver: {err}"
+            )),
         }
     }
 
@@ -763,7 +866,10 @@ mod test {
     #[tokio::test]
     async fn a_postgres_pool_runs_every_session_in_utc() {
         let Ok(uri) = std::env::var("ADBC_POSTGRESQL_TEST_URI") else {
-            eprintln!("Skipping a_postgres_pool_runs_every_session_in_utc: ADBC_POSTGRESQL_TEST_URI is not set");
+            skip_outside_ci(
+                "a_postgres_pool_runs_every_session_in_utc needs ADBC_POSTGRESQL_TEST_URI, a \
+                 database whose sessions default to a zone other than UTC",
+            );
             return;
         };
         let mut driver = ManagedDriver::load_from_name(
@@ -856,7 +962,9 @@ mod test {
     #[test]
     fn the_rule_follows_the_server_and_needs_a_session_in_utc() {
         let Ok(db) = try_get_sqlite() else {
-            eprintln!("Skipping the_rule_follows_the_server_and_needs_a_session_in_utc because the SQLite ADBC driver was not found");
+            skip_outside_ci(
+                "the_rule_follows_the_server_and_needs_a_session_in_utc needs the SQLite ADBC driver",
+            );
             return;
         };
         let pool = AdbcConnectionPoolBuilder::new(db)
