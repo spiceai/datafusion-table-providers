@@ -44,7 +44,7 @@ use self::sql_table::AdbcDBTable;
 #[cfg(feature = "adbc-federation")]
 mod federation;
 
-mod sql_table;
+pub(crate) mod sql_table;
 mod write;
 
 #[derive(Debug, Snafu)]
@@ -160,6 +160,8 @@ where
         let pool = Arc::clone(&self.pool);
         let conn = Arc::clone(&pool).connect().await?;
         let schema = get_schema(conn, &table_reference).await?;
+        // The connection above found the pool's rule: the server's, on a session in UTC.
+        let zoned_timestamps = self.pool.zoned_timestamps().await?;
         let dyn_pool: Arc<DynAdbcConnectionPool<D>> = pool;
 
         let table_provider = Arc::new(AdbcDBTable::new_with_schema(
@@ -167,6 +169,7 @@ where
             Arc::clone(&schema),
             table_reference.clone(),
             dialect,
+            zoned_timestamps,
             #[cfg(feature = "adbc-federation")]
             self.function_support.clone(),
             #[cfg(feature = "adbc-federation")]

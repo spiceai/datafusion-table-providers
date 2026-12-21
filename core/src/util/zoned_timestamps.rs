@@ -529,6 +529,14 @@ impl ZonedTimestamps {
         }
     }
 
+    /// Whether the engine is certain to be `PostgreSQL` itself ([`Self::postgres`]), so the
+    /// rule sends an expression that names a zone, in `PostgreSQL`'s SQL. The default, and
+    /// the rule for a server that only speaks `PostgreSQL`'s protocol, send none.
+    #[must_use]
+    pub fn is_postgres(&self) -> bool {
+        self.allowed
+    }
+
     /// The rule that writes a candidate plan in terms the engine shares, to run before
     /// [`Self::supports_plan`]. It leaves what it does not know unchanged.
     #[must_use]
