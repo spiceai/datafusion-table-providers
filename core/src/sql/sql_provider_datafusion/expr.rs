@@ -909,6 +909,7 @@ pub(super) fn expr_contains_subquery_or_outer_ref(expr: &Expr) -> datafusion::er
         Expr::ScalarSubquery(_)
         | Expr::InSubquery(_)
         | Expr::Exists(_)
+        | Expr::SetComparison(_)
         | Expr::OuterReferenceColumn(_, _) => {
             found = true;
             Ok(TreeNodeRecursion::Stop)

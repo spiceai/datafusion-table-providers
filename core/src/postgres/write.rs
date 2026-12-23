@@ -495,6 +495,22 @@ mod tests {
             .map_err(|e| e.to_string())
     }
 
+    /// The server reads `+09:00` as nine hours behind UTC, so the text of a local time that is
+    /// read back as a date must not reach it as it was written.
+    #[test]
+    fn the_text_of_a_local_time_is_refused() {
+        let local = Expr::ScalarFunction(ScalarFunction {
+            func: datafusion::functions::datetime::timezone(),
+            args: vec![lit("+09:00"), col("ts")],
+        });
+        for local in [local, ts_in("+09:00")] {
+            let text = Expr::Cast(Cast::new(Box::new(local), DataType::Utf8));
+            let date = Expr::Cast(Cast::new(Box::new(text), DataType::Date32));
+            let filter = date.eq(Expr::Literal(ScalarValue::Date32(Some(20_454)), None));
+            written(&ZonedTimestamps::postgres(), &[filter]).expect_err("must be refused");
+        }
+    }
+
     /// The offsets of the zone go with the statement, as they do with a scan, and a filter
     /// without a zone is written as it was. The time zone database has Kathmandu at +5:41:16
     /// until 1920, at +5:30 until 1986, and at +5:45 since.

@@ -154,7 +154,7 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
 /// for an `AT TIME ZONE` see [`holds_at_time_zone`].
 ///
 /// A plan that cannot be walked counts as holding one, so it is not sent.
-fn contains_what_only_datafusion_runs(plan: &LogicalPlan) -> bool {
+pub(crate) fn contains_what_only_datafusion_runs(plan: &LogicalPlan) -> bool {
     let mut found = false;
     let walked = plan.apply_with_subqueries(|node| {
         found = matches!(

@@ -13,7 +13,6 @@ use arrow::{
     util::display::{ArrayFormatter, FormatOptions},
 };
 use bollard::models::HealthConfig;
-use chrono::TimeZone;
 use datafusion::{
     catalog::TableProvider,
     datasource::MemTable,
@@ -395,18 +394,6 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
     let d = format!("date_trunc('{unit}', {z})");
     let year = rng.random_range(1900..2099);
     let month = rng.random_range(1..=12);
-    // `DataFusion` turns a test on the year into a range, and drops every row if the midnight
-    // that starts it does not exist in the zone, as in Kolkata in 1906. It is then wrong.
-    let offsets: arrow::array::timezone::Tz = zone.parse().expect("zone");
-    let begins = |year: i32| {
-        offsets
-            .with_ymd_and_hms(year, 1, 1, 0, 0, 0)
-            .single()
-            .is_some()
-    };
-    let whole_year = (year..)
-        .find(|year| begins(*year) && begins(year + 1))
-        .expect("a year");
     let local = format!("{year}-{month:02}-01");
     let instant = format!("{local}T04:00:00Z");
     let offsets = ["+09:00", "-05:30", "+14:00", "-11:00"];
@@ -459,7 +446,7 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         format!("SELECT id, extract(hour FROM {z}), extract(dow FROM {z}), extract(week FROM {z}), extract(isoyear FROM {z}), extract(isodow FROM {z}) FROM t"),
         format!("SELECT extract(year FROM {z}) AS y, extract(quarter FROM {z}) AS q, extract(doy FROM {z}) AS doy, count(*) FROM t GROUP BY 1, 2, 3"),
         format!("SELECT id FROM t WHERE extract(hour FROM {z}) BETWEEN 9 AND 16"),
-        format!("SELECT id FROM t WHERE extract(year FROM {z}) = {whole_year}"),
+        format!("SELECT id FROM t WHERE extract(year FROM {z}) = {year}"),
         format!("SELECT CAST({z} AS DATE) AS d, count(*) FROM t GROUP BY 1"),
         format!("SELECT id FROM t WHERE CAST({z} AS DATE) = DATE '{local}'"),
         // nested

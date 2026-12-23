@@ -616,6 +616,7 @@ impl ZonedTimestamps {
             keeps_names: false,
             node,
             steady_inputs: OnceCell::new(),
+            local_inputs: OnceCell::new(),
         }
     }
 
@@ -707,6 +708,11 @@ impl ZonedTimestamps {
             if (l.zone.is_some() || r.zone.is_some())
                 && !(left.is_instant(&l) && right.is_instant(&r))
             {
+                return None;
+            }
+            let is_local =
+                left.is_local_time_or_start(&l.expr) || right.is_local_time_or_start(&r.expr);
+            if is_local && (left.is_instant(&l) || right.is_instant(&r)) {
                 return None;
             }
             changed |= l.changed || r.changed;
@@ -862,23 +868,34 @@ pub(crate) fn at_zone(function: &ScalarFunction) -> Option<&str> {
     }
 }
 
-/// Whether `expr` is a local time that this rule made of an instant.
-fn is_local_time(expr: &Expr) -> bool {
-    match expr {
-        Expr::Alias(alias) => is_local_time(&alias.expr),
-        Expr::Cast(Cast { expr, field }) => {
-            matches!(field.data_type(), DataType::Timestamp(_, None)) && is_local_time(expr)
-        }
-        Expr::ScalarFunction(function) => function
-            .func
-            .inner()
-            .downcast_ref::<RemoteFunction>()
-            .is_some_and(|remote| {
-                remote.sql_name == TIMEZONE
-                    && matches!(remote.returns, Returns::Timestamp { zone: None, .. })
-            }),
-        _ => false,
-    }
+/// Whether an expression of `node` or of a node below it makes a local time of an instant.
+/// What cannot be walked counts as making one.
+fn makes_a_local_time(node: &LogicalPlan) -> bool {
+    let is_made = |expr: &Expr| {
+        Ok(match expr {
+            Expr::ScalarFunction(function) => is_at_time_zone(function) || is_made_local(function),
+            _ => false,
+        })
+    };
+    node.exists(|node| {
+        let exprs = node.expressions();
+        Ok(exprs
+            .iter()
+            .any(|expr| expr.exists(is_made).unwrap_or(true)))
+    })
+    .unwrap_or(true)
+}
+
+/// Whether `function` is the local time that this rule made of an instant.
+fn is_made_local(function: &ScalarFunction) -> bool {
+    function
+        .func
+        .inner()
+        .downcast_ref::<RemoteFunction>()
+        .is_some_and(|remote| {
+            remote.sql_name == TIMEZONE
+                && matches!(remote.returns, Returns::Timestamp { zone: None, .. })
+        })
 }
 
 fn is_instant_type(data_type: &DataType) -> bool {
@@ -1014,6 +1031,8 @@ struct Rewriter<'a> {
     node: Option<&'a LogicalPlan>,
     /// [`has_steady_inputs`] of `node`, worked out when an expression first asks.
     steady_inputs: OnceCell<bool>,
+    /// Whether an input of `node` makes a local time, worked out when an expression first asks.
+    local_inputs: OnceCell<bool>,
 }
 
 impl Rewriter<'_> {
@@ -1122,7 +1141,7 @@ impl Rewriter<'_> {
                 match self.rewrite(child, Use::Value) {
                     Ok(child) if child.zone.is_none() => {
                         changed |= child.changed;
-                        reads_a_local_time |= is_local_time(&child.expr);
+                        reads_a_local_time |= self.is_local_time(&child.expr);
                         Ok(Transformed::yes(child.expr))
                     }
                     _ => {
@@ -1157,6 +1176,85 @@ impl Rewriter<'_> {
     fn is_utc(&self, expr: &Expr) -> std::result::Result<bool, Refused> {
         let data_type = self.data_type(expr)?;
         Ok(is_instant_type(&data_type) && zone_of(&data_type).is_none())
+    }
+
+    /// Whether `expr` is a local time made of an instant, here or by an input of `self.node`.
+    fn is_local_time(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Alias(alias) => self.is_local_time(&alias.expr),
+            // Its type does not tell it from another zone-less time.
+            Expr::Column(_) => {
+                self.data_type(expr)
+                    .map_or(true, |of| matches!(of, DataType::Timestamp(_, None)))
+                    && *self.local_inputs.get_or_init(|| {
+                        self.node
+                            .is_some_and(|node| node.inputs().into_iter().any(makes_a_local_time))
+                    })
+            }
+            Expr::Cast(Cast { expr, field }) => {
+                matches!(field.data_type(), DataType::Timestamp(_, None))
+                    && self.is_local_time(expr)
+            }
+            Expr::ScalarFunction(function) => is_made_local(function),
+            // These give one of their operands unchanged.
+            Expr::Case(case) => case
+                .when_then_expr
+                .iter()
+                .map(|(_, then)| then)
+                .chain(&case.else_expr)
+                .any(|result| self.is_local_time(result)),
+            Expr::AggregateFunction(aggregate) => {
+                matches!(aggregate.func.name(), "min" | "max")
+                    && aggregate
+                        .params
+                        .args
+                        .iter()
+                        .any(|arg| self.is_local_time(arg))
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Self::is_local_time`], or the start of a unit of one.
+    fn is_local_time_or_start(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Alias(alias) => self.is_local_time_or_start(&alias.expr),
+            Expr::ScalarFunction(function) if function.func.name() == "date_trunc" => function
+                .args
+                .iter()
+                .any(|arg| self.is_local_time_or_start(arg)),
+            expr => self.is_local_time(expr),
+        }
+    }
+
+    /// Whether both engines compare `operands` with each other alike, as far as a local time
+    /// among them goes. `DataFusion` compares one with an instant in the zone of its session,
+    /// which the engine's session does not have, and `PostgreSQL` rounds a constant to a
+    /// microsecond.
+    fn compares_local_times(&self, operands: &[&Expr]) -> std::result::Result<(), Refused> {
+        if !operands
+            .iter()
+            .any(|expr| self.is_local_time_or_start(expr))
+        {
+            return Ok(());
+        }
+        for operand in operands {
+            if is_instant_type(&self.data_type(operand)?) {
+                return Err(Refused);
+            }
+            // Nothing about `NULL` depends on the zone or is rounded.
+            if matches!(operand, Expr::Literal(value, _) if value.is_null()) {
+                continue;
+            }
+            if let Some(value) = constant(operand)? {
+                let local = DataType::Timestamp(TimeUnit::Nanosecond, None);
+                match value.cast_to(&local).map_err(|_| Refused)? {
+                    ScalarValue::TimestampNanosecond(Some(nanos), _) if nanos % 1_000 == 0 => {}
+                    _ => return Err(Refused),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn facts(&self, zone: &str) -> std::result::Result<Arc<ZoneFacts>, Refused> {
@@ -1202,7 +1300,7 @@ impl Rewriter<'_> {
         );
         let usage = if reads_instant { Use::Key } else { Use::Value };
         let inner = self.rewrite(*cast.expr, usage)?;
-        if is_local_time(&inner.expr) {
+        if self.is_local_time_or_start(&inner.expr) {
             // A comparison casts it to the finer unit of the other side, which loses nothing.
             let is_listed = match (self.data_type(&inner.expr)?, cast.field.data_type()) {
                 (_, DataType::Date32) => true,
@@ -1272,7 +1370,9 @@ impl Rewriter<'_> {
         if zones.iter().all(Option::is_none) {
             // The engines read some fields of a local time differently, and nothing is known of
             // a function that is not listed.
-            if rewritten.iter().any(is_local_time) && !reads_a_listed_field(&func, &rewritten) {
+            if rewritten.iter().any(|arg| self.is_local_time(arg))
+                && !reads_a_listed_field(&func, &rewritten)
+            {
                 return Err(Refused);
             }
             let expr = Expr::ScalarFunction(ScalarFunction::new_udf(func, rewritten));
@@ -1421,6 +1521,8 @@ impl Rewriter<'_> {
             return Err(Refused);
         }
         let zone = at_zone(&function).ok_or(Refused)?.to_string();
+        // `DataFusion` fails on a name it does not know. `Z` is a name of UTC only in a type.
+        zone.parse::<Tz>().map_err(|_| Refused)?;
         let expr = Expr::ScalarFunction(function.clone());
         let name = expr.schema_name().to_string();
         let returns = self.data_type(&expr)?;
@@ -1463,6 +1565,14 @@ impl Rewriter<'_> {
         function: ScalarFunction,
         usage: Use,
     ) -> std::result::Result<Rewritten, Refused> {
+        // The text in it is as the query has it.
+        if replaces_text(&function) {
+            for arg in &function.args {
+                if mentions_a_zone_itself(arg, &|| self.schema).map_err(|_| Refused)? {
+                    return Err(Refused);
+                }
+            }
+        }
         let expr = Expr::ScalarFunction(function);
         let zone = zone_of(&self.data_type(&expr)?).cloned();
         let Expr::ScalarFunction(function) = expr else {
@@ -1538,8 +1648,11 @@ impl Rewriter<'_> {
         let BinaryExpr { left, op, right } = binary;
         let mut left = self.rewrite(*left, operands)?;
         let mut right = self.rewrite(*right, operands)?;
-        if !compares && (is_local_time(&left.expr) || is_local_time(&right.expr)) {
+        if !compares && (self.is_local_time(&left.expr) || self.is_local_time(&right.expr)) {
             return Err(Refused);
+        }
+        if compares {
+            self.compares_local_times(&[&left.expr, &right.expr])?;
         }
         let mut changed = left.changed || right.changed;
         if left.zone.is_some() || right.zone.is_some() {
@@ -1641,6 +1754,7 @@ impl Rewriter<'_> {
         let value = self.rewrite(*between.expr, Use::Key)?;
         let low = self.rewrite(*between.low, Use::Key)?;
         let high = self.rewrite(*between.high, Use::Key)?;
+        self.compares_local_times(&[&value.expr, &low.expr, &high.expr])?;
         let mut changed = value.changed || low.changed || high.changed;
         let (low, high) = if value.zone.is_some() || low.zone.is_some() || high.zone.is_some() {
             changed = true;
@@ -1672,6 +1786,11 @@ impl Rewriter<'_> {
             .into_iter()
             .map(|item| self.rewrite(item, Use::Key))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let operands: Vec<_> = std::iter::once(&value)
+            .chain(&items)
+            .map(|operand| &operand.expr)
+            .collect();
+        self.compares_local_times(&operands)?;
         let zoned = value.zone.is_some() || items.iter().any(|item| item.zone.is_some());
         if zoned {
             self.one_type(&items.iter().collect::<Vec<_>>())?;
@@ -1731,6 +1850,12 @@ impl Rewriter<'_> {
         for (when, then) in case.when_then_expr {
             conditions.push(plain(*when)?);
             results.push(self.rewrite(*then, Use::Value)?);
+        }
+        if let Some(operand) = &operand {
+            let operands: Vec<_> = std::iter::once(operand.as_ref())
+                .chain(&conditions)
+                .collect();
+            self.compares_local_times(&operands)?;
         }
         let has_else = case.else_expr.is_some();
         if let Some(otherwise) = case.else_expr {
@@ -2662,6 +2787,7 @@ mod tests {
             let strict = ZonedTimestamps::default();
             assert_eq!(sent_as_local_time(&strict, sql).await, None, "{sql}");
         }
+        let mut wrong = vec![];
         for expr in [
             // The instant of a local time that is no constant.
             "nts AT TIME ZONE 'Asia/Seoul'",
@@ -2674,10 +2800,53 @@ mod tests {
             "lag(ts AT TIME ZONE 'Asia/Seoul') OVER (ORDER BY id)",
             "extract(hour FROM (CASE WHEN random() < 0.5 THEN ts END) AT TIME ZONE 'Asia/Seoul')",
             "date_trunc('day', (SELECT ts FROM t LIMIT 1) AT TIME ZONE 'Asia/Seoul')",
+            // The local time is one of several results, or an aggregate's.
+            "extract(second FROM CASE WHEN id > 1 THEN ts AT TIME ZONE 'UTC' END)",
+            "extract(second FROM max(ts AT TIME ZONE 'UTC'))",
+            // `PostgreSQL` would round these to a microsecond.
+            "ts AT TIME ZONE 'UTC' < TIMESTAMP '2026-01-01 00:00:00.0000001'",
+            "ts AT TIME ZONE 'UTC' < '2026-01-01 00:00:00.0000001'",
+            "ts AT TIME ZONE 'UTC' IN (TIMESTAMP '2026-01-01 00:00:00.0000001')",
+            "ts AT TIME ZONE 'UTC' BETWEEN '2026-01-01' AND '2026-01-02 00:00:00.0000001'",
+            // `DataFusion` reads the local time in the zone of its session, not the engine's.
+            "ts AT TIME ZONE 'UTC' = ts",
+            "date_trunc('day', ts AT TIME ZONE 'UTC') = ts",
+            "ts IN (ts AT TIME ZONE 'UTC')",
+            "ts BETWEEN ts AT TIME ZONE 'UTC' AND ts",
+            "CASE ts WHEN ts AT TIME ZONE 'UTC' THEN 1 END",
+            // `DataFusion` knows no such zone.
+            "extract(hour FROM ts AT TIME ZONE 'Z')",
+            // The engines write a time as text in different forms.
+            "CAST(date_trunc('day', ts AT TIME ZONE 'UTC') AS VARCHAR)",
+            // The text of a local time, read back as a date.
+            "CAST(CAST(ts AT TIME ZONE '+09:00' AS VARCHAR) AS DATE)",
         ] {
             let sql = format!("SELECT {expr} AS x FROM t");
-            assert_eq!(sent_as_local_time(&zones, &sql).await, None, "{sql}");
+            if let Some(sent) = sent_as_local_time(&zones, &sql).await {
+                wrong.push(format!("{sql}\n  -> {sent}"));
+            }
         }
+        let sql = "SELECT a.id FROM t a JOIN t b ON a.ts AT TIME ZONE 'UTC' = b.ts";
+        // A subquery's column holds the local time.
+        let column = "FROM (SELECT ts, ts AT TIME ZONE 'UTC' AS z FROM t) AS s";
+        for sql in [
+            sql.to_string(),
+            format!("SELECT extract(second FROM z) AS x {column}"),
+            format!("SELECT ts FROM (SELECT * {column}) AS s WHERE z = ts"),
+        ] {
+            if let Some(sent) = sent_as_local_time(&zones, &sql).await {
+                wrong.push(format!("{sql}\n  -> {sent}"));
+            }
+        }
+        for sql in [
+            format!("SELECT extract(hour FROM z) AS x {column} WHERE z >= '2026-01-01'"),
+            "SELECT id FROM t WHERE ts AT TIME ZONE 'UTC' IS DISTINCT FROM NULL".to_string(),
+        ] {
+            if sent_as_local_time(&zones, &sql).await.is_none() {
+                wrong.push(format!("{sql}\n  stays local"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Only a value that differs from copy to copy keeps the plan local, not every aggregate,

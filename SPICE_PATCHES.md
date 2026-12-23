@@ -26,6 +26,7 @@ itself, and takes the API changes from upstream's own move
 | `x AT TIME ZONE 'zone'`, which DataFusion plans as `timezone(zone, x)`, is sent to PostgreSQL as an offset lookup, or stays local | PostgreSQL applies its own time zone release, or the query stays local | `zoned_timestamps_match_datafusion`, `at_time_zone_is_sent_as_the_local_time` |
 | The PostgreSQL writer passes on which filters a scan takes | An `UPDATE` or `DELETE` that repeats an expression fails with `column "__common_expr_1" does not exist` | `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` |
 | `ASOF JOIN` and `MATERIALIZED` CTEs run in DataFusion | The query fails: no engine here reads the SQL | `an_asof_join_runs_in_datafusion`, `a_materialized_cte_runs_in_datafusion` |
+| A local time stays local where PostgreSQL would read it another way: as text, in seconds, next to an instant, or next to a part of a microsecond | A scan returns other rows, and a `DELETE` removes them | `at_time_zone_is_sent_as_the_local_time`, `the_text_of_a_local_time_is_refused` |
 | `AT TIME ZONE` runs in DataFusion for every engine but PostgreSQL | The query fails: `no such function: timezone` on SQLite | `at_time_zone_runs_in_datafusion` |
 | An offset is found in text for a date with spaces around it, which Arrow 60 trims | The offset is ignored, and the filter names another day | the `timestamp_text` tests |
 
