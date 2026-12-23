@@ -86,6 +86,10 @@ async fn a_pool_connects_with_a_uri_or_key_value_pairs() {
             format!("postgresql://cs_equals:ab=cd==@localhost:{port},localhost:{down}/postgres?sslmode=disable"),
             "cs_equals",
         ),
+        (
+            format!("postgresql://cs_equals:ab=cd==@db.invalid:{port}/postgres?hostaddr=127.0.0.1&sslmode=disable"),
+            "cs_equals",
+        ),
     ] {
         let pool = PostgresConnectionPool::new(params(&connection_string))
             .await

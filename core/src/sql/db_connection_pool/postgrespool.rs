@@ -846,7 +846,7 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
 
 /// Names what a pool connects to. Tables of pools with the same name are joined in one
 /// query on one of the pools, so it covers every setting that picks the server or the
-/// tables a name refers to.
+/// tables a name refers to. Text is quoted, so that no value can pass for another setting.
 fn get_join_context(config: &Config) -> JoinPushDown {
     let mut join_push_context_str = String::new();
     for host in config.get_hosts() {
@@ -859,13 +859,13 @@ fn get_join_context(config: &Config) -> JoinPushDown {
         join_push_context_str.push_str(&format!("port={port},"));
     }
     if let Some(dbname) = config.get_dbname() {
-        join_push_context_str.push_str(&format!("db={dbname},"));
+        join_push_context_str.push_str(&format!("db={dbname:?},"));
     }
     if let Some(user) = config.get_user() {
-        join_push_context_str.push_str(&format!("user={user},"));
+        join_push_context_str.push_str(&format!("user={user:?},"));
     }
     if let Some(options) = config.get_options() {
-        join_push_context_str.push_str(&format!("options={options},"));
+        join_push_context_str.push_str(&format!("options={options:?},"));
     }
 
     JoinPushDown::AllowedFor(join_push_context_str)
@@ -1017,8 +1017,12 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
 /// Checks that one of the hosts is reachable, so that the error can name a wrong host or port.
 ///
 /// [`Config::connect`] tries the hosts in turn, each on its own port or all on the only one,
-/// so one that is down is no error while another is up.
+/// so one that is down is no error while another is up. With `hostaddr` it connects to that
+/// address, and the host, which only names the server, need not resolve.
 async fn verify_postgres_config(config: &Config) -> Result<()> {
+    if !config.get_hostaddrs().is_empty() {
+        return Ok(());
+    }
     let ports = config.get_ports();
     let mut unreachable = None;
     for (i, host) in config.get_hosts().iter().enumerate() {
@@ -1912,6 +1916,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             "postgresql://u:p@a:1/db?hostaddr=10.0.0.2",
             "postgresql://u:p@a:1/db?options=-csearch_path%3Dx",
             "postgresql://u:p@a:1/db?options=-csearch_path%3Dy",
+            "postgresql://u,options=-csearch_path%3Dy:p@a:1/db",
         ];
         let contexts: std::collections::HashSet<_> = uris.iter().map(|uri| context(uri)).collect();
         assert_eq!(contexts.len(), uris.len(), "{contexts:?}");
