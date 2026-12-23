@@ -17,7 +17,7 @@ use crate::{
 use async_trait::async_trait;
 use bb8::ErrorSink;
 use bb8_postgres::tokio_postgres::{
-    config::{Host, SslMode},
+    config::{Host, SslMode, TargetSessionAttrs},
     types::ToSql,
     Config,
 };
@@ -866,6 +866,11 @@ fn get_join_context(config: &Config) -> JoinPushDown {
     }
     if let Some(options) = config.get_options() {
         join_push_context_str.push_str(&format!("options={options:?},"));
+    }
+    // A primary and its standbys may hold different rows at the same time.
+    let session = config.get_target_session_attrs();
+    if session != TargetSessionAttrs::Any {
+        join_push_context_str.push_str(&format!("target_session_attrs={session:?},"));
     }
 
     JoinPushDown::AllowedFor(join_push_context_str)
@@ -1917,6 +1922,8 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             "postgresql://u:p@a:1/db?options=-csearch_path%3Dx",
             "postgresql://u:p@a:1/db?options=-csearch_path%3Dy",
             "postgresql://u,options=-csearch_path%3Dy:p@a:1/db",
+            "postgresql://u:p@a:1/db?target_session_attrs=read-write",
+            "postgresql://u:p@a:1/db?target_session_attrs=read-only",
         ];
         let contexts: std::collections::HashSet<_> = uris.iter().map(|uri| context(uri)).collect();
         assert_eq!(contexts.len(), uris.len(), "{contexts:?}");
