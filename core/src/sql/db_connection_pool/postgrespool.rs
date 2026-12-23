@@ -799,15 +799,15 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
     let mut ssl_mode = "verify-full".to_string();
     let mut ssl_rootcert_path = None;
 
-    // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
-    let authority = uri.find('@').map_or(0, |at| at + 1);
-    // A second `@` may be one of the password, whose end would then be read as the host or a
-    // parameter, and errors name those.
+    // Only the `@` that ends the user and password may be unescaped, and they hold no `/` or
+    // `?`. Otherwise a part of the password could be read as the host or a parameter, which
+    // errors name.
+    let scheme = uri.find("://").map_or(0, |at| at + 3);
+    let authority = uri[scheme..].find('@').map_or(scheme, |at| scheme + at + 1);
     ensure!(
-        !uri[authority..].contains('@'),
+        !uri[scheme..authority].contains(['/', '?']) && !uri[authority..].contains('@'),
         InvalidConnectionUriSnafu {
-            reason:
-                "a password or another value in it contains an unescaped `@`. Write it as `%40`."
+            reason: "a password or another value in it contains an unescaped `@`, `/` or `?`. Write them as `%40`, `%2F` and `%3F`."
         }
     );
     let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
@@ -1918,13 +1918,6 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 "verify-full",
                 None,
             ),
-            // The password holds a `?` and what looks like a parameter.
-            (
-                "postgresql://u:p?sslmode=disable&x@h/db?sslmode=require",
-                "postgresql://u:p?sslmode=disable&x@h/db",
-                "require",
-                None,
-            ),
         ] {
             assert!(is_connection_uri(uri), "{uri}");
             let (actual, actual_mode, actual_cert) =
@@ -1976,16 +1969,19 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
 
     #[test]
     fn a_connection_uri_is_refused_without_repeating_it() {
-        const AT_SIGN: &str =
-            "a password or another value in it contains an unescaped `@`. Write it as `%40`.";
+        const UNESCAPED: &str = "a password or another value in it contains an unescaped `@`, `/` or `?`. Write them as `%40`, `%2F` and `%3F`.";
         const MODE: &str = "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`.";
         const HOST: &str = "it has a `host` or `port` parameter. Write them as `host:port` before the database name.";
         for (uri, reason) in [
             // Used as they are, these would put the end of the password into an error.
-            ("postgresql://u:hun@ter2@h/db", AT_SIGN),
-            ("postgresql://u:hun@ter2@h/db?sslmode=disable", AT_SIGN),
-            ("postgresql://u:hun@te/r2@h/db", AT_SIGN),
-            ("postgresql://u:hun@t?sslrootcert=er2@h/db", AT_SIGN),
+            ("postgresql://u:hun@ter2@h/db", UNESCAPED),
+            ("postgresql://u:hun@ter2@h/db?sslmode=disable", UNESCAPED),
+            ("postgresql://u:hun@te/r2@h/db", UNESCAPED),
+            ("postgresql://u:hun@t?sslrootcert=er2@h/db", UNESCAPED),
+            ("postgresql://u:hun?ter2@h/db", UNESCAPED),
+            ("postgresql://u:hun/ter2@h/db", UNESCAPED),
+            ("postgresql://h/db?user=u&password=hun@ter2", UNESCAPED),
+            ("postgresql://h?password=hun@ter2&user=u", UNESCAPED),
             ("postgresql://u:p@h/db?sslmode=verify_full", MODE),
             ("postgresql://u:p@h/db?sslmode=Verify-Full", MODE),
             ("postgresql://u:p@h/db?sslmode=allow", MODE),
