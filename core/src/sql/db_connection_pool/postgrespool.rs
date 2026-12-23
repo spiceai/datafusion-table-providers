@@ -16,8 +16,13 @@ use crate::{
 };
 use async_trait::async_trait;
 use bb8::ErrorSink;
-use bb8_postgres::tokio_postgres::{config::Host, types::ToSql, Config};
+use bb8_postgres::tokio_postgres::{
+    config::{Host, SslMode},
+    types::ToSql,
+    Config,
+};
 use native_tls::{Certificate, TlsConnector};
+use percent_encoding::percent_decode_str;
 use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use snafu::{prelude::*, ResultExt};
@@ -86,6 +91,11 @@ pub enum Error {
         host: String,
         port: u16,
     },
+
+    #[snafu(display(
+        "Invalid `sslmode` in the connection string. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
+    ))]
+    InvalidUriSslModeError,
 
     #[snafu(display(
         "Invalid root certificate path: {path}. Ensure it points to a valid root certificate, or provide inline PEM content."
@@ -492,6 +502,8 @@ impl PostgresConnectionPool {
         // Remove the "pg_" prefix from the keys to keep backward compatibility
         let params = util::remove_prefix_from_hashmap_keys(params, "pg_");
 
+        // The connection string without the password and the TLS parameters. A URI
+        // keeps its password, which `Config` decodes.
         let mut connection_string = String::new();
         let mut ssl_mode = "verify-full".to_string();
         let mut ssl_rootcert: Option<String> = None;
@@ -501,7 +513,12 @@ impl PostgresConnectionPool {
             .get("connection_string")
             .map(SecretBox::expose_secret)
         {
-            let (str, mode, cert_path, password) = parse_connection_string(pg_connection_string);
+            let (str, mode, cert_path, password) = if is_connection_uri(pg_connection_string) {
+                let (uri, mode, cert_path) = split_uri_tls_params(pg_connection_string)?;
+                (uri, mode, cert_path, None)
+            } else {
+                parse_connection_string(pg_connection_string)
+            };
             connection_string = str;
             ssl_mode = mode;
             if password_provider.is_none() {
@@ -561,17 +578,18 @@ impl PostgresConnectionPool {
         }
 
         let mode = match ssl_mode.as_str() {
-            "disable" => "disable",
-            "prefer" => "prefer",
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
             // tokio_postgres supports only disable, require and prefer
-            _ => "require",
+            _ => SslMode::Require,
         };
 
-        // Password is never included in the connection string — it flows
-        // through the PasswordProvider on each connection instead.
-        connection_string.push_str(format!("sslmode={mode} ").as_str());
+        // A password provider, the caller's or the one that wraps the static password
+        // below, sets the password on each connection. Without one, `config` connects
+        // with the password of a URI, if it has any.
         let mut config =
             Config::from_str(connection_string.as_str()).context(ConnectionPoolSnafu)?;
+        config.ssl_mode(mode);
 
         if let Some(application_name) = params.get("application_name").map(SecretBox::expose_secret)
         {
@@ -740,8 +758,8 @@ fn parse_connection_string(
 
     let str_params: Vec<&str> = pg_connection_string.split_whitespace().collect();
     for param in str_params {
-        let param = param.split('=').collect::<Vec<&str>>();
-        if let (Some(&name), Some(&value)) = (param.first(), param.get(1)) {
+        // Only the first `=` separates: a value, such as a password, may contain more.
+        if let Some((name, value)) = param.split_once('=') {
             match name {
                 "sslmode" => {
                     ssl_mode = value.to_string();
@@ -760,6 +778,62 @@ fn parse_connection_string(
     }
 
     (connection_string, ssl_mode, ssl_rootcert_path, password)
+}
+
+/// Whether a connection string is a [connection URI] rather than `key=value` pairs, by the
+/// schemes that libpq and [`Config`] accept.
+///
+/// [connection URI]: https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS
+fn is_connection_uri(connection_string: &str) -> bool {
+    let connection_string = connection_string.trim_start();
+    connection_string.starts_with("postgresql://") || connection_string.starts_with("postgres://")
+}
+
+/// Takes `sslmode` and `sslrootcert` out of a connection URI, and returns the URI without
+/// them, the TLS mode (`verify-full` when the URI has none), and the certificate path.
+///
+/// [`Config`] parses everything else, but it refuses `sslrootcert` and the `verify-*` modes.
+fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
+    let uri = uri.trim();
+    let mut ssl_mode = "verify-full".to_string();
+    let mut ssl_rootcert_path = None;
+
+    // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
+    let authority = uri.find('@').map_or(0, |at| at + 1);
+    let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
+        return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
+    };
+
+    let mut kept = Vec::new();
+    for param in uri[query + 1..].split('&') {
+        match param.split_once('=') {
+            Some(("sslmode", value)) => {
+                ensure!(
+                    matches!(
+                        value,
+                        "disable" | "prefer" | "require" | "verify-ca" | "verify-full"
+                    ),
+                    InvalidUriSslModeSnafu
+                );
+                ssl_mode = value.to_string();
+            }
+            Some(("sslrootcert", value)) => {
+                let path = percent_decode_str(value)
+                    .decode_utf8()
+                    .ok()
+                    .context(InvalidRootCertPathSnafu { path: value })?;
+                ssl_rootcert_path = Some(path.into_owned());
+            }
+            _ => kept.push(param),
+        }
+    }
+
+    let mut stripped = uri[..query].to_string();
+    if !kept.is_empty() {
+        stripped.push('?');
+        stripped.push_str(&kept.join("&"));
+    }
+    Ok((stripped, ssl_mode, ssl_rootcert_path))
 }
 
 fn get_join_context(config: &Config) -> JoinPushDown {
@@ -1727,6 +1801,73 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         assert_eq!(ssl_mode, "disable");
         assert!(cert_path.is_none());
         assert_eq!(password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn parse_connection_string_keeps_equals_signs_in_values() {
+        let (conn_str, _, _, password) = parse_connection_string(
+            "host=localhost user=postgres password=ab=cd== dbname=mydb options=-csearch_path=app",
+        );
+        assert_eq!(password.as_deref(), Some("ab=cd=="));
+        assert_eq!(
+            conn_str.trim(),
+            "host=localhost user=postgres dbname=mydb options=-csearch_path=app"
+        );
+    }
+
+    #[test]
+    fn a_connection_uri_gives_up_only_its_tls_params() {
+        for (uri, stripped, mode, cert) in [
+            // libpq's default is `prefer`; the pool's is `verify-full` in every form.
+            (
+                "postgresql://u:p@h:5433/db",
+                "postgresql://u:p@h:5433/db",
+                "verify-full",
+                None,
+            ),
+            (
+                " postgres://u:p@h/db?sslmode=disable\n",
+                "postgres://u:p@h/db",
+                "disable",
+                None,
+            ),
+            (
+                "postgresql://u:p@h/db?connect_timeout=5&sslmode=verify-ca&sslrootcert=%2Fca%20dir/ca.pem&options=-csearch_path%3Dapp",
+                "postgresql://u:p@h/db?connect_timeout=5&options=-csearch_path%3Dapp",
+                "verify-ca",
+                Some("/ca dir/ca.pem"),
+            ),
+            // The password holds a `?` and what looks like a parameter.
+            (
+                "postgresql://u:p?sslmode=disable&x@h/db?sslmode=require",
+                "postgresql://u:p?sslmode=disable&x@h/db",
+                "require",
+                None,
+            ),
+        ] {
+            assert!(is_connection_uri(uri), "{uri}");
+            let (actual, actual_mode, actual_cert) =
+                split_uri_tls_params(uri).expect("the URI is valid");
+            assert_eq!(
+                (actual.as_str(), actual_mode.as_str(), actual_cert.as_deref()),
+                (stripped, mode, cert),
+                "{uri}"
+            );
+            Config::from_str(&actual).expect("Config accepts what is left");
+        }
+        assert!(!is_connection_uri("host=postgresql://h user=u"));
+    }
+
+    #[test]
+    fn a_connection_uri_refuses_an_unknown_sslmode_without_repeating_it() {
+        for mode in ["verify_full", "Verify-Full", "", "allow"] {
+            let err = split_uri_tls_params(&format!("postgresql://u:hunter2@h/db?sslmode={mode}"))
+                .expect_err("the mode is not one the pool has");
+            assert_eq!(
+                err.to_string(),
+                "Invalid `sslmode` in the connection string. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
+            );
+        }
     }
 
     #[test]
