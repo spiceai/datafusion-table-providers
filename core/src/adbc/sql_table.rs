@@ -106,7 +106,7 @@ impl<T, P> AdbcDBTable<T, P> {
 
     fn create_physical_plan(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         schema: &SchemaRef,
         sql: String,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -144,7 +144,7 @@ impl<T, P> TableProvider for AdbcDBTable<T, P> {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -169,7 +169,7 @@ struct AdbcSqlExec<T, P> {
 
 impl<T, P> AdbcSqlExec<T, P> {
     fn new(
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         schema: &SchemaRef,
         pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         sql: String,
@@ -271,8 +271,8 @@ impl<T: 'static, P: 'static> ExecutionPlan for AdbcSqlExec<T, P> {
         }
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::CopyToChildren
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -418,7 +418,7 @@ mod tests {
             (
                 &postgres,
                 &zoned,
-                "\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+                "\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (&postgres, &with_offset, "\"nts\" < '2026-12-04 15:00:00'"),
             (
@@ -442,7 +442,7 @@ mod tests {
         for (zoned_timestamps, expected) in [
             (
                 Some(ZonedTimestamps::postgres()),
-                "\"users\".\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+                "\"users\".\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 None,

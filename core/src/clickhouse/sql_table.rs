@@ -21,7 +21,7 @@ use super::ClickHouseTable;
 impl ClickHouseTable {
     fn build_sql(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<String> {
@@ -93,7 +93,7 @@ impl TableProvider for ClickHouseTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

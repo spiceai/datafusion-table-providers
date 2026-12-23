@@ -10,7 +10,10 @@ use crate::{
         dbconnection::{get_schema, query_arrow},
         DbConnectionPool,
     },
-    util::{supported_functions::FunctionSupport, zoned_timestamps::ZonedTimestamps},
+    util::{
+        supported_functions::FunctionSupport,
+        zoned_timestamps::{holds_at_time_zone, ZonedTimestamps},
+    },
 };
 use async_trait::async_trait;
 use datafusion::{
@@ -183,10 +186,13 @@ impl<T, P> SqlTable<T, P> {
 
     /// The form of a scan filter to write in SQL, or `None` to keep it local.
     fn filter_to_push(&self, filter: &Expr) -> Option<Expr> {
-        match &self.zoned_timestamps {
-            Some(zoned) => zoned.rewrite_filter(filter, &DFSchema::try_from(self.schema()).ok()?),
-            None => Some(filter.clone()),
-        }
+        let filter = match &self.zoned_timestamps {
+            Some(zoned) => {
+                zoned.rewrite_filter(filter, &DFSchema::try_from(self.schema()).ok()?)?
+            }
+            None => filter.clone(),
+        };
+        (!holds_at_time_zone(&filter)).then_some(filter)
     }
 
     #[must_use]
@@ -228,7 +234,7 @@ impl<T, P> SqlTable<T, P> {
 
     pub fn scan_to_sql(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<String> {
@@ -304,7 +310,7 @@ impl<T, P> SqlTable<T, P> {
 
     fn create_physical_plan(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         sql: String,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let exec = SqlExec::new(
@@ -431,7 +437,7 @@ impl<T, P> TableProvider for SqlTable<T, P> {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -463,11 +469,11 @@ impl<T, P> TableProvider for SqlTable<T, P> {
 pub fn plan_sql_scan(
     provider: &dyn TableProvider,
     state: &dyn Session,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
     plan_sql: impl FnOnce(
-        Option<&Vec<usize>>,
+        Option<&[usize]>,
         &[Expr],
         Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>>,
@@ -512,7 +518,7 @@ fn apply_local_filters(
     state: &dyn Session,
     plan: Arc<dyn ExecutionPlan>,
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     local: &[Expr],
     limit: Option<usize>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -566,7 +572,7 @@ impl<T, P> Display for SqlTable<T, P> {
 
 pub fn project_schema_safe(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<SchemaRef> {
     let schema = match projection {
         Some(columns) => {
@@ -611,7 +617,7 @@ impl<T, P> Clone for SqlExec<T, P> {
 
 impl<T, P> SqlExec<T, P> {
     pub fn new(
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         schema: &SchemaRef,
         pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         sql: String,
@@ -958,8 +964,8 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
         Ok(self)
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::CopyToChildren
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -1554,7 +1560,7 @@ mod tests {
                 (
                     &postgres,
                     &zoned,
-                    Some("\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)"),
+                    Some("\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)"),
                 ),
                 (&strict, &zoned, None),
                 (
@@ -2582,9 +2588,12 @@ mod tests {
         }
 
         #[test]
-        fn test_supports_limit_pushdown() {
+        fn test_limit_behavior() {
             let exec = make_exec("SELECT * FROM t");
-            assert!(exec.supports_limit_pushdown());
+            assert_eq!(
+                exec.limit_behavior(),
+                datafusion::physical_plan::LimitBehavior::CopyToChildren
+            );
         }
     }
 
@@ -2654,7 +2663,7 @@ mod tests {
             };
             assert_eq!(
                 sent(ZonedTimestamps::postgres()).as_deref(),
-                Some("(\"ts\" >= CAST('2026-12-05T15:00:00+00:00' AS TIMESTAMP))")
+                Some("(\"ts\" >= CAST('2026-12-05T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))")
             );
             assert_eq!(sent(ZonedTimestamps::default()), None);
         }

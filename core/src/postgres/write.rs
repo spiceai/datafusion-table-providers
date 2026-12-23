@@ -14,7 +14,7 @@ use datafusion::{
         TableProvider, TableType,
     },
     execution::{SendableRecordBatchStream, TaskContext},
-    logical_expr::{dml::InsertOp, Expr},
+    logical_expr::{dml::InsertOp, Expr, TableProviderFilterPushDown},
     physical_plan::{metrics::MetricsSet, DisplayAs, DisplayFormatType, ExecutionPlan},
     scalar::ScalarValue,
     sql::unparser::{dialect::PostgreSqlDialect, Unparser},
@@ -159,10 +159,20 @@ impl TableProvider for PostgresTableWriter {
         Some(self.postgres.constraints())
     }
 
+    /// An `UPDATE` or a `DELETE` takes its filters from the optimized plan. One left above the
+    /// scan can name a column of the plan's own there, such as `__common_expr_1` for a repeated
+    /// expression, which the table does not have. One in the scan names the table's columns.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
+        self.read_provider.supports_filters_pushdown(filters)
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

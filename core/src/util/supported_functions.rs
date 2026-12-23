@@ -410,7 +410,9 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::logical_expr::builder::LogicalTableSource;
     use datafusion::logical_expr::expr::ScalarFunction;
-    use datafusion::logical_expr::{create_udf, ColumnarValue, LogicalPlanBuilder, Subquery};
+    use datafusion::logical_expr::{
+        create_udf, ColumnarValue, LogicalPlanBuilder, Subquery, TableScanBuilder,
+    };
     use datafusion::prelude::{col, lit};
     use datafusion::scalar::ScalarValue;
     use std::sync::Arc;
@@ -423,11 +425,12 @@ mod tests {
             Field::new("val", DataType::Utf8, true),
         ]));
         let source = Arc::new(LogicalTableSource::new(schema));
-        let plan = LogicalPlanBuilder::scan_with_filters(
-            "t",
-            source,
-            Some(vec![0]),
-            vec![call("any_fn", vec![col("t.val")])],
+        let plan = LogicalPlanBuilder::table_scan(
+            TableScanBuilder::new("t", source)
+                .with_projection(Some(vec![0]))
+                .with_filters(vec![call("any_fn", vec![col("t.val")])])
+                .build()
+                .expect("table scan"),
         )
         .expect("filtered scan with a pruned argument")
         .build()

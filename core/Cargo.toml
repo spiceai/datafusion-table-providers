@@ -11,7 +11,7 @@ arrow = { workspace = true, features = ["ffi"] }
 arrow-ipc = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
 arrow-flight = { workspace = true, optional = true, features = [
-  "flight-sql-experimental",
+  "flight-sql",
   "tls-ring",
   "tls-native-roots",
 ] }

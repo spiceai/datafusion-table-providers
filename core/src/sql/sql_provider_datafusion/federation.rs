@@ -13,10 +13,10 @@ use crate::sql::sql_provider_datafusion::{
     get_stream, to_execution_error, SqlTable, UnableToGetSchemaSnafu,
 };
 use crate::util::supported_functions::contains_unsupported_functions;
-use crate::util::zoned_timestamps::ZonedTimestamps;
+use crate::util::zoned_timestamps::{holds_at_time_zone, ZonedTimestamps};
 use datafusion::{
     arrow::datatypes::SchemaRef,
-    common::TableReference,
+    common::{tree_node::TreeNodeRecursion, TableReference},
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::LogicalPlan,
     optimizer::OptimizerRule,
@@ -93,12 +93,14 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
         // Fail safe: if the support check itself errors, treat the plan as
         // containing unsupported functions (i.e. do not federate) so we never
         // unparse a plan the remote can't handle.
-        self.function_support.as_ref().is_none_or(|func_supp| {
-            !contains_unsupported_functions(plan, func_supp).unwrap_or(true)
-        }) && self
-            .zoned_timestamps
-            .as_ref()
-            .is_none_or(|zoned| zoned.supports_plan(plan))
+        !contains_what_only_datafusion_runs(plan)
+            && self.function_support.as_ref().is_none_or(|func_supp| {
+                !contains_unsupported_functions(plan, func_supp).unwrap_or(true)
+            })
+            && self
+                .zoned_timestamps
+                .as_ref()
+                .is_none_or(|zoned| zoned.supports_plan(plan))
     }
 
     /// Runs on a whole candidate plan before [`Self::can_execute_plan`] sees it.
@@ -145,6 +147,27 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
             .context(UnableToGetSchemaSnafu)
             .map_err(to_execution_error)
     }
+}
+
+/// Whether `plan` holds something with no SQL that every engine reads: an `ASOF JOIN` has
+/// another syntax in each engine that has one, the unparser refuses a `MATERIALIZED` CTE, and
+/// for an `AT TIME ZONE` see [`holds_at_time_zone`].
+///
+/// A plan that cannot be walked counts as holding one, so it is not sent.
+fn contains_what_only_datafusion_runs(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let walked = plan.apply_with_subqueries(|node| {
+        found = matches!(
+            node,
+            LogicalPlan::AsOfJoin(_) | LogicalPlan::MaterializedCte(_)
+        ) || node.expressions().iter().any(holds_at_time_zone);
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found || walked.is_err()
 }
 
 #[cfg(test)]

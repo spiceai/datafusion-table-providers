@@ -1,9 +1,10 @@
 //! Which timestamps in a named time zone an engine without such a type can answer.
 //!
-//! `DataFusion` has a timestamp type that names a zone: `ts AT TIME ZONE 'Asia/Seoul'` is the
-//! same instant as `ts`, and remembers the zone for the functions that need a local time.
-//! `PostgreSQL` has no such type. Its `AT TIME ZONE` turns an instant into a zone-less local
-//! time, which a session zone then turns back into some other instant.
+//! `DataFusion` has a timestamp type that names a zone: `ts` cast to `Timestamp(_, 'Asia/Seoul')`
+//! is the same instant as `ts`, and remembers the zone for the functions that need a local time.
+//! `PostgreSQL` has no such type. In both engines, `ts AT TIME ZONE 'Asia/Seoul'` turns an
+//! instant into a zone-less local time and a zone-less time into an instant. `DataFusion` plans
+//! it as a call of `timezone('Asia/Seoul', ts)`, and types the second result in the zone.
 //!
 //! [`ZonedTimestamps`] closes that gap with one invariant:
 //!
@@ -14,7 +15,7 @@
 //! Equality, order, grouping, joins and `NULL` tests on such a value are then the same
 //! operation on the same 64-bit instant in both engines, so they need no argument about
 //! daylight saving. Only the expressions that read or write a local time do, and they are
-//! the three in [`Rewriter::scalar_function`] and [`Rewriter::cast`].
+//! those in [`Rewriter::scalar_function`], [`Rewriter::at_time_zone`] and [`Rewriter::cast`].
 //!
 //! The SQL names no zone. The engine has its own copy of the time zone database, of another
 //! release, and each server behind one address can have a different one. So the SQL carries
@@ -814,7 +815,7 @@ pub(crate) fn is_utc(zone: &str) -> bool {
         .any(|name| zone.eq_ignore_ascii_case(name))
 }
 
-/// The first zone other than UTC that a cast or a constant of `expr` names.
+/// The first zone other than UTC that a cast, a constant or an `AT TIME ZONE` of `expr` names.
 pub(crate) fn named_zone(expr: &Expr) -> Option<Arc<str>> {
     let mut zone = None;
     let _ = expr.apply(|node| {
@@ -823,6 +824,9 @@ pub(crate) fn named_zone(expr: &Expr) -> Option<Arc<str>> {
                 zone_of(field.data_type()).cloned()
             }
             Expr::Literal(value, _) => zone_of(&value.data_type()).cloned(),
+            Expr::ScalarFunction(function) if is_at_time_zone(function) => at_zone(function)
+                .filter(|zone| !is_utc(zone))
+                .map(Arc::from),
             _ => None,
         };
         Ok(if zone.is_some() {
@@ -832,6 +836,49 @@ pub(crate) fn named_zone(expr: &Expr) -> Option<Arc<str>> {
         })
     });
     zone
+}
+
+/// Whether `function` is `DataFusion`'s own `timezone(zone, value)`, which
+/// `value AT TIME ZONE 'zone'` is planned as, and not a [`TIMEZONE`] this rule wrote.
+pub(crate) fn is_at_time_zone(function: &ScalarFunction) -> bool {
+    function.func.name() == TIMEZONE && !is_marker(function)
+}
+
+/// Whether `expr` holds an `AT TIME ZONE` that this rule did not rewrite. Few engines have the
+/// function `DataFusion` plans it as, and those have their own time zone database, so it is not
+/// sent. What cannot be walked counts as holding one.
+pub(crate) fn holds_at_time_zone(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(expr, Expr::ScalarFunction(function) if is_at_time_zone(function)))
+    })
+    .unwrap_or(true)
+}
+
+/// The zone that a call for which [`is_at_time_zone`] holds names, if it is a constant.
+pub(crate) fn at_zone(function: &ScalarFunction) -> Option<&str> {
+    match function.args.first()? {
+        Expr::Literal(zone, _) => zone.try_as_str().flatten(),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a local time that this rule made of an instant.
+fn is_local_time(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_local_time(&alias.expr),
+        Expr::Cast(Cast { expr, field }) => {
+            matches!(field.data_type(), DataType::Timestamp(_, None)) && is_local_time(expr)
+        }
+        Expr::ScalarFunction(function) => function
+            .func
+            .inner()
+            .downcast_ref::<RemoteFunction>()
+            .is_some_and(|remote| {
+                remote.sql_name == TIMEZONE
+                    && matches!(remote.returns, Returns::Timestamp { zone: None, .. })
+            }),
+        _ => false,
+    }
 }
 
 fn is_instant_type(data_type: &DataType) -> bool {
@@ -894,6 +941,8 @@ fn mentions_a_zone_itself<'a>(expr: &Expr, schema: &dyn Fn() -> &'a DFSchema) ->
             // whose type is not known gets the closer look.
             Expr::ScalarFunction(function) => {
                 is_marker(function) && !replaces_text(function)
+                    // The local time of an instant has no zone in its type.
+                    || is_at_time_zone(function)
                     || node
                         .get_type(schema())
                         .map_or(true, |data_type| holds_a_zone(&data_type))
@@ -1060,9 +1109,10 @@ impl Rewriter<'_> {
 
     /// Any other expression: its children are rewritten as values. Neither they nor the
     /// expression itself may be a timestamp in a zone, because nothing is known about what
-    /// the engine does with it.
+    /// the engine does with it. The same goes for a local time made of one.
     fn children(&self, expr: Expr) -> std::result::Result<Rewritten, Refused> {
         let mut changed = false;
+        let mut reads_a_local_time = false;
         let mut refused = false;
         let expr = expr
             .map_children(|child| {
@@ -1072,6 +1122,7 @@ impl Rewriter<'_> {
                 match self.rewrite(child, Use::Value) {
                     Ok(child) if child.zone.is_none() => {
                         changed |= child.changed;
+                        reads_a_local_time |= is_local_time(&child.expr);
                         Ok(Transformed::yes(child.expr))
                     }
                     _ => {
@@ -1082,7 +1133,7 @@ impl Rewriter<'_> {
             })
             .map_err(|_| Refused)?
             .data;
-        if holds_a_zone(&self.data_type(&expr)?) {
+        if holds_a_zone(&self.data_type(&expr)?) || reads_a_local_time {
             return Err(Refused);
         }
         Ok(Rewritten {
@@ -1118,8 +1169,8 @@ impl Rewriter<'_> {
     /// `CAST(value AS Timestamp(_, zone))` of an instant is that instant: both types hold it
     /// as UTC. `CAST(value AS DATE)` of a value in a zone is its local date.
     ///
-    /// A zone-less value cast to a zone is refused. Both engines read it as a local time, but
-    /// `DataFusion` fails on one the zone has twice or never, and `PostgreSQL` picks one.
+    /// A zone-less value cast to a zone is refused unless it is a constant. It is a local time,
+    /// and only the start of a unit of one is turned back into an instant here.
     fn cast(&self, cast: Cast, usage: Use) -> std::result::Result<Rewritten, Refused> {
         if let Some(zone) = zone_of(cast.field.data_type()).cloned() {
             let expr = Expr::Cast(cast.clone());
@@ -1151,6 +1202,17 @@ impl Rewriter<'_> {
         );
         let usage = if reads_instant { Use::Key } else { Use::Value };
         let inner = self.rewrite(*cast.expr, usage)?;
+        if is_local_time(&inner.expr) {
+            // A comparison casts it to the finer unit of the other side, which loses nothing.
+            let is_listed = match (self.data_type(&inner.expr)?, cast.field.data_type()) {
+                (_, DataType::Date32) => true,
+                (DataType::Timestamp(from, _), DataType::Timestamp(to, None)) => *to >= from,
+                _ => false,
+            };
+            if !is_listed {
+                return Err(Refused);
+            }
+        }
         let (expr, changed) = match (inner.zone, cast.field.data_type()) {
             (None, _) => (inner.expr, inner.changed),
             (Some(zone), DataType::Date32) => {
@@ -1189,6 +1251,9 @@ impl Rewriter<'_> {
         if is_marker(&function) {
             return self.marker(function, usage);
         }
+        if is_at_time_zone(&function) {
+            return self.at_time_zone(function, usage);
+        }
         let name = Expr::ScalarFunction(function.clone())
             .schema_name()
             .to_string();
@@ -1205,6 +1270,11 @@ impl Rewriter<'_> {
             rewritten.push(arg.expr);
         }
         if zones.iter().all(Option::is_none) {
+            // The engines read some fields of a local time differently, and nothing is known of
+            // a function that is not listed.
+            if rewritten.iter().any(is_local_time) && !reads_a_listed_field(&func, &rewritten) {
+                return Err(Refused);
+            }
             let expr = Expr::ScalarFunction(ScalarFunction::new_udf(func, rewritten));
             if holds_a_zone(&self.data_type(&expr)?) {
                 return Err(Refused);
@@ -1339,6 +1409,54 @@ impl Rewriter<'_> {
         }
     }
 
+    /// `value AT TIME ZONE 'zone'`. Of an instant it is the local time, which is looked up as
+    /// for a function that reads one. Of anything else it is the cast to a timestamp in the
+    /// zone, which [`Self::cast`] refuses unless it is a constant.
+    fn at_time_zone(
+        &self,
+        function: ScalarFunction,
+        usage: Use,
+    ) -> std::result::Result<Rewritten, Refused> {
+        if !self.allowed {
+            return Err(Refused);
+        }
+        let zone = at_zone(&function).ok_or(Refused)?.to_string();
+        let expr = Expr::ScalarFunction(function.clone());
+        let name = expr.schema_name().to_string();
+        let returns = self.data_type(&expr)?;
+        let [_, value] = <[Expr; 2]>::try_from(function.args).map_err(|_| Refused)?;
+        if !is_instant_type(&returns) {
+            let inner = self.rewrite(value, Use::Key)?;
+            if !self.is_instant(&inner) {
+                return Err(Refused);
+            }
+            let local = if is_utc(&zone) {
+                marker(TIMEZONE, None, name, vec![zone_literal("UTC"), inner.expr])
+            } else {
+                self.repeatable(local_time(&*self.facts(&zone)?, name, inner.expr))?
+            };
+            return Ok(Rewritten {
+                expr: local,
+                zone: None,
+                changed: true,
+            });
+        }
+        let value_type = self.data_type(&value)?;
+        let cast = Cast::new(Box::new(value), returns.clone());
+        match zone_of(&returns) {
+            Some(zone) => {
+                let value = constant(&Expr::Cast(cast))?.ok_or(Refused)?;
+                self.constant_in_zone(&value, zone, &expr, usage)
+            }
+            // Every zone-less time is one instant in UTC. Text can hold another offset.
+            None if matches!(value_type, DataType::Timestamp(_, None)) => Ok(Rewritten {
+                changed: true,
+                ..self.cast(cast, usage)?
+            }),
+            None => Err(Refused),
+        }
+    }
+
     /// An expression this rule wrote. Its arguments hold what it needs and nothing to rewrite.
     fn marker(
         &self,
@@ -1420,6 +1538,9 @@ impl Rewriter<'_> {
         let BinaryExpr { left, op, right } = binary;
         let mut left = self.rewrite(*left, operands)?;
         let mut right = self.rewrite(*right, operands)?;
+        if !compares && (is_local_time(&left.expr) || is_local_time(&right.expr)) {
+            return Err(Refused);
+        }
         let mut changed = left.changed || right.changed;
         if left.zone.is_some() || right.zone.is_some() {
             if !compares {
@@ -1451,7 +1572,7 @@ impl Rewriter<'_> {
     /// when the query says `bound`. `None` if `value` has no zone or `bound` is no constant.
     ///
     /// `DataFusion`'s own coercion and cast work it out, so a local time the zone has twice or
-    /// never, which they reject, is refused here too.
+    /// never is the instant they read it as.
     fn bound(
         &self,
         value: &Rewritten,
@@ -1776,6 +1897,22 @@ fn is_from(zone: &Arc<str>, instant: &Expr, since: i64) -> Option<Expr> {
     Some(binary_expr(instant.clone(), Operator::GtEq, since))
 }
 
+/// Whether `func` reads a field of a local time, or truncates one, as both engines do.
+fn reads_a_listed_field(func: &ScalarUDF, args: &[Expr]) -> bool {
+    let [Expr::Literal(unit, _), _] = args else {
+        return false;
+    };
+    let Some(unit) = unit.try_as_str().flatten().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let unit = unit.as_str();
+    match func.name() {
+        "date_part" => LOCAL_FIELDS.contains(&unit),
+        "date_trunc" => LOCAL_UNITS.contains(&unit) || INSTANT_UNITS.contains(&unit),
+        _ => false,
+    }
+}
+
 fn is_logical(op: Operator) -> bool {
     matches!(op, Operator::And | Operator::Or)
 }
@@ -1961,15 +2098,57 @@ mod tests {
             util::pretty::pretty_format_batches,
         },
         datasource::{empty::EmptyTable, provider_as_source},
-        execution::context::SessionContext,
-        logical_expr::LogicalPlanBuilder,
+        execution::{
+            context::SessionContext, session_state::SessionStateBuilder, SessionStateDefaults,
+        },
+        logical_expr::{
+            planner::{ExprPlanner, PlannerResult},
+            LogicalPlanBuilder,
+        },
         optimizer::{analyzer::type_coercion::TypeCoercion, AnalyzerRule, OptimizerContext},
         sql::unparser::{dialect::PostgreSqlDialect, Unparser},
     };
 
     use super::*;
 
+    /// Plans `x AT TIME ZONE 'zone'` as a cast to a timestamp in the zone, which keeps the
+    /// instant. SQL that names the zone of a value in another way gives the same plan, such as
+    /// `arrow_cast` or a column declared in a zone. `DataFusion` plans it as `timezone(zone, x)`.
+    #[derive(Debug)]
+    struct AtTimeZoneAsCast;
+
+    impl ExprPlanner for AtTimeZoneAsCast {
+        fn plan_at_time_zone(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+            let [Expr::Literal(zone, _), value] = args.as_slice() else {
+                return Ok(PlannerResult::Original(args));
+            };
+            let zone = zone.try_as_str().flatten().expect("a zone");
+            let in_zone = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(zone)));
+            Ok(PlannerResult::Planned(datafusion::prelude::cast(
+                value.clone(),
+                in_zone,
+            )))
+        }
+    }
+
+    /// A session that plans `AT TIME ZONE` as [`AtTimeZoneAsCast`] does.
+    fn session_with_zoned_casts() -> SessionContext {
+        let mut planners: Vec<Arc<dyn ExprPlanner>> = vec![Arc::new(AtTimeZoneAsCast)];
+        planners.extend(SessionStateDefaults::default_expr_planners());
+        SessionContext::new_with_state(
+            SessionStateBuilder::new()
+                .with_default_features()
+                .with_expr_planners(planners)
+                .build(),
+        )
+    }
+
+    /// The plan of `sql`, with each `AT TIME ZONE` a cast.
     async fn plan(sql: &str) -> LogicalPlan {
+        plan_in(session_with_zoned_casts(), sql).await
+    }
+
+    async fn plan_in(ctx: SessionContext, sql: &str) -> LogicalPlan {
         let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC")));
         let at = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("Asia/Seoul")));
         let declared = Schema::new(vec![
@@ -1981,7 +2160,6 @@ mod tests {
             Field::new("ts", utc, true),
             Field::new("nts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
         ]);
-        let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(EmptyTable::new(Arc::new(schema))))
             .expect("register");
         ctx.register_table("declared", Arc::new(EmptyTable::new(Arc::new(declared))))
@@ -1997,9 +2175,17 @@ mod tests {
             .data
     }
 
-    /// The SQL `sql` is sent as, or `None` if it stays local.
+    /// The SQL `sql` is sent as with each `AT TIME ZONE` a cast, or `None` if it stays local.
     async fn sent(zoned: &ZonedTimestamps, sql: &str) -> Option<String> {
-        let plan = plan(sql).await;
+        sent_plan(zoned, plan(sql).await, sql)
+    }
+
+    /// The SQL `sql` is sent as with `DataFusion`'s own `AT TIME ZONE`.
+    async fn sent_as_local_time(zoned: &ZonedTimestamps, sql: &str) -> Option<String> {
+        sent_plan(zoned, plan_in(SessionContext::new(), sql).await, sql)
+    }
+
+    fn sent_plan(zoned: &ZonedTimestamps, plan: LogicalPlan, sql: &str) -> Option<String> {
         let rewritten = rewrite(zoned, plan.clone());
         if !zoned.supports_plan(&rewritten) {
             return None;
@@ -2227,11 +2413,17 @@ mod tests {
         let sql = "SELECT id FROM t WHERE date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'UTC' >= TIMESTAMP '2026-12-13 00:00:00'";
         let sent_bound = sent(&zones, sql).await.expect(sql);
         assert!(sent_bound.contains("'2026-12-13 00:00:00'"), "{sent_bound}");
-        // 01:30 happens twice in New York on this day and 02:30 never does on the other.
-        for bound in ["2026-11-01 01:30:00", "2026-03-08 02:30:00"] {
+        // 01:30 happens twice in New York on this day, and the second is in standard time, five
+        // hours behind UTC. 02:30 never happens on the other, and is read an hour later, as
+        // 03:30 in daylight saving time. `PostgreSQL` documents both readings as its own.
+        for (bound, instant) in [
+            ("2026-11-01 01:30:00", "2026-11-01T06:30:00+00:00"),
+            ("2026-03-08 02:30:00", "2026-03-08T07:30:00+00:00"),
+        ] {
             let sql =
                 format!("SELECT id FROM t WHERE ts AT TIME ZONE 'America/New_York' >= '{bound}'");
-            assert_eq!(sent(&zones, &sql).await, None, "{sql}");
+            let sent = sent(&zones, &sql).await.expect(&sql);
+            assert!(sent.contains(&format!("'{instant}'")), "{sent}");
         }
         // `PostgreSQL` would round this to a microsecond.
         let sql = "SELECT id FROM t WHERE ts AT TIME ZONE 'Asia/Seoul' >= TIMESTAMP '2026-12-13 00:00:00.000000001'";
@@ -2432,10 +2624,59 @@ mod tests {
             ),
             (
                 "SELECT id, at FROM declared WHERE at >= '2026-12-05 00:00:00' ORDER BY at",
-                r#"SELECT "declared"."id", "declared"."at" FROM "declared" WHERE ("declared"."at" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)) ORDER BY "declared"."at" ASC NULLS LAST"#,
+                r#"SELECT "declared"."id", "declared"."at" FROM "declared" WHERE ("declared"."at" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)) ORDER BY "declared"."at" ASC NULLS LAST"#,
             ),
         ] {
             assert_eq!(sent(&zones, sql).await.as_deref(), Some(expected), "{sql}");
+        }
+    }
+
+    /// `DataFusion` reads `ts AT TIME ZONE 'zone'` as the local time of the instant, zone-less.
+    #[tokio::test]
+    async fn at_time_zone_is_sent_as_the_local_time() {
+        let zones = ZonedTimestamps::postgres();
+        let local = r#"timezone(seconds(offset("t"."ts")), "t"."ts")"#;
+        let day = format!("date_trunc('day', {local})");
+        for (sql, expected) in [
+            (
+                "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d, count(*) AS n FROM t GROUP BY 1",
+                format!(r#"SELECT {day} AS "d", count(1) AS "n" FROM "t" GROUP BY {day}"#),
+            ),
+            (
+                "SELECT id FROM t WHERE CAST(ts AT TIME ZONE 'Asia/Seoul' AS DATE) = DATE '2026-12-13'",
+                format!(r#"SELECT "t"."id" FROM "t" WHERE (CAST({local} AS DATE) = CAST('2026-12-13' AS DATE))"#),
+            ),
+            // One offset, and UTC, need no lookup.
+            (
+                "SELECT date_trunc('hour', ts AT TIME ZONE '-03:30') AS h FROM t",
+                r#"SELECT date_trunc('hour', timezone(seconds(-12600), "t"."ts")) AS "h" FROM "t""#.to_string(),
+            ),
+            (
+                "SELECT date_trunc('hour', ts AT TIME ZONE 'UTC') AS h FROM t",
+                r#"SELECT date_trunc('hour', timezone('UTC', "t"."ts")) AS "h" FROM "t""#.to_string(),
+            ),
+        ] {
+            let sent = sent_as_local_time(&zones, sql).await.expect(sql);
+            assert_eq!(brief(&sent), expected, "{sql}");
+            // An engine without the functions gets only plans that name no zone.
+            let strict = ZonedTimestamps::default();
+            assert_eq!(sent_as_local_time(&strict, sql).await, None, "{sql}");
+        }
+        for expr in [
+            // The instant of a local time that is no constant.
+            "nts AT TIME ZONE 'Asia/Seoul'",
+            "ts AT TIME ZONE 'Asia/Seoul' AT TIME ZONE 'America/New_York'",
+            "date_trunc('millisecond', ts AT TIME ZONE 'Asia/Seoul')",
+            "extract(epoch FROM ts AT TIME ZONE 'Asia/Seoul')",
+            "extract(second FROM ts AT TIME ZONE 'Asia/Seoul')",
+            "CAST(ts AT TIME ZONE 'Asia/Seoul' AS VARCHAR)",
+            "ts AT TIME ZONE 'Asia/Seoul' + INTERVAL '1 day'",
+            "lag(ts AT TIME ZONE 'Asia/Seoul') OVER (ORDER BY id)",
+            "extract(hour FROM (CASE WHEN random() < 0.5 THEN ts END) AT TIME ZONE 'Asia/Seoul')",
+            "date_trunc('day', (SELECT ts FROM t LIMIT 1) AT TIME ZONE 'Asia/Seoul')",
+        ] {
+            let sql = format!("SELECT {expr} AS x FROM t");
+            assert_eq!(sent_as_local_time(&zones, &sql).await, None, "{sql}");
         }
     }
 
@@ -2570,7 +2811,7 @@ mod tests {
 
     fn session_in(zone: &str) -> datafusion::config::ConfigOptions {
         let mut config = datafusion::config::ConfigOptions::default();
-        config.execution.time_zone = Some(zone.to_string());
+        config.execution.time_zone = Some(zone.parse().expect("a time zone"));
         config
     }
 
@@ -2919,7 +3160,7 @@ mod tests {
     /// `zoned_timestamps_match_datafusion`.
     #[tokio::test]
     async fn the_plan_gives_the_answer_datafusion_does() {
-        let (mut compared, mut rows) = (0, 0);
+        let (mut compared, mut compared_local_times, mut rows) = (0, 0, 0);
         for zone in [
             "Asia/Seoul",          // skips midnights until 1961, never repeats one
             "America/New_York",    // changes at 02:00
@@ -2959,8 +3200,10 @@ mod tests {
                 ("ts2", in_utc(ts2), true),
             ])
             .expect("batch");
-            let ctx = SessionContext::new();
-            ctx.register_batch("t", batch).expect("register");
+            let ctx = session_with_zoned_casts();
+            ctx.register_batch("t", batch.clone()).expect("register");
+            let local_times = SessionContext::new();
+            local_times.register_batch("t", batch).expect("register");
 
             let z = format!("ts AT TIME ZONE '{zone}'");
             let mut queries = vec![
@@ -2997,13 +3240,15 @@ mod tests {
                 let expected = answer(&ctx, &optimized).await;
                 assert!(expected.len() > 1, "{query}");
                 // A whole query is sent as it was written, and a part of one can be optimized.
-                for plan in [written, optimized] {
+                for (plan, is_optimized) in [(written, false), (optimized, true)] {
                     let zones = ZonedTimestamps::postgres();
                     let rewritten = rewrite(&zones, plan);
                     assert!(zones.supports_plan(&rewritten), "{query}");
                     let (rewritten, models) = modelled(rewritten);
-                    // A bound is a constant in UTC. All else needs a function of the engine.
-                    let in_engine = !query.contains("WHERE ts AT TIME ZONE");
+                    // A bound is a constant in UTC, and the optimizer makes a bound of a
+                    // compared hour, which has one length. All else needs a function of the engine.
+                    let hour_is_a_bound = is_optimized && query.contains("WHERE date_trunc('hour'");
+                    let in_engine = !query.contains("WHERE ts AT TIME ZONE") && !hour_is_a_bound;
                     assert_eq!(models > 0, in_engine, "{query}");
                     let actual = answer(&ctx, &rewritten).await;
                     assert_eq!(expected.len(), actual.len(), "{query}");
@@ -3013,8 +3258,43 @@ mod tests {
                     compared += 1;
                 }
             }
+
+            // The same for the zone-less local time that `DataFusion` makes of it.
+            let mut queries = vec![
+                format!("SELECT id, CAST({z} AS DATE) AS d FROM t"),
+                format!(
+                    "SELECT id, extract(year FROM {z}), extract(week FROM {z}), \
+                     extract(doy FROM {z}), extract(dow FROM {z}), extract(hour FROM {z}), \
+                     extract(minute FROM {z}) FROM t"
+                ),
+                format!("SELECT id FROM t WHERE {z} >= '1950-06-01' AND {z} < TIMESTAMP '2030-12-15 00:00:00'"),
+                format!("SELECT id FROM t WHERE {z} BETWEEN '1915-06-15' AND '1999-12-15'"),
+            ];
+            for unit in LOCAL_UNITS {
+                let d = format!("date_trunc('{unit}', {z})");
+                queries.push(format!("SELECT id, {d} FROM t"));
+                queries.push(format!("SELECT {d} AS d, count(*) FROM t GROUP BY 1"));
+                queries.push(format!("SELECT id FROM t WHERE {d} > '1967-07-01'"));
+            }
+            for query in queries {
+                let written = local_times.sql(&query).await.expect(&query);
+                let written = written.logical_plan().clone();
+                let optimized = local_times.state().optimize(&written).expect(&query);
+                let expected = answer(&local_times, &optimized).await;
+                assert!(expected.len() > 1, "{query}");
+                for plan in [written, optimized] {
+                    let zones = ZonedTimestamps::postgres();
+                    let rewritten = rewrite(&zones, plan);
+                    assert!(zones.supports_plan(&rewritten), "{query}");
+                    let (rewritten, models) = modelled(rewritten);
+                    assert!(models > 0, "{query}");
+                    assert_eq!(expected, answer(&local_times, &rewritten).await, "{query}");
+                    compared_local_times += 1;
+                }
+            }
         }
         assert_eq!(compared, 15 * 25 * 2);
+        assert_eq!(compared_local_times, 15 * (4 + 3 * LOCAL_UNITS.len()) * 2);
         assert!(rows > 15_000, "{rows}");
     }
 }
