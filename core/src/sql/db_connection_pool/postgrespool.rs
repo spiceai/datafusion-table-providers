@@ -93,15 +93,9 @@ pub enum Error {
         port: u16,
     },
 
-    #[snafu(display(
-        "Invalid `sslmode` in the connection string. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
-    ))]
-    InvalidUriSslModeError,
-
-    #[snafu(display(
-        "Invalid connection string: a password or another value in it contains an unescaped `@`. Write it as `%40`."
-    ))]
-    UnescapedAtSignError,
+    /// `reason` never repeats a part of the URI, which may hold a password.
+    #[snafu(display("Invalid connection string: {reason}"))]
+    InvalidConnectionUriError { reason: &'static str },
 
     #[snafu(display(
         "Invalid root certificate path: {path}. Ensure it points to a valid root certificate, or provide inline PEM content."
@@ -799,39 +793,63 @@ fn is_connection_uri(connection_string: &str) -> bool {
 /// them, the TLS mode (`verify-full` when the URI has none), and the certificate path.
 ///
 /// [`Config`] parses everything else, but it refuses `sslrootcert` and the `verify-*` modes.
+/// A URI that [`Config`] would read otherwise than libpq is refused.
 fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
     let uri = uri.trim();
     let mut ssl_mode = "verify-full".to_string();
     let mut ssl_rootcert_path = None;
 
     // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
-    let authority = uri.find('@').map_or(0, |at| at + 1);
+    let scheme = uri.find("://").map_or(0, |at| at + 3);
+    let authority = uri.find('@').map_or(scheme, |at| at + 1);
     // A second `@` may be one of the password, whose end would then be read as the host or a
     // parameter, and errors name those.
-    ensure!(!uri[authority..].contains('@'), UnescapedAtSignSnafu);
+    ensure!(
+        !uri[authority..].contains('@'),
+        InvalidConnectionUriSnafu {
+            reason:
+                "a password or another value in it contains an unescaped `@`. Write it as `%40`."
+        }
+    );
     let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
         return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
     };
+    let has_host = !matches!(uri.as_bytes()[authority], b'/' | b'?');
 
+    let decode = |text| {
+        percent_decode_str(text)
+            .decode_utf8()
+            .ok()
+            .context(InvalidConnectionUriSnafu {
+                reason: "a parameter in it is not UTF-8 text.",
+            })
+    };
     let mut kept = Vec::new();
     for param in uri[query + 1..].split('&') {
-        match param.split_once('=') {
-            Some(("sslmode", value)) => {
+        let Some((name, value)) = param.split_once('=') else {
+            kept.push(param);
+            continue;
+        };
+        match decode(name)?.as_ref() {
+            "sslmode" => {
+                ssl_mode = decode(value)?.into_owned();
                 ensure!(
                     matches!(
-                        value,
+                        ssl_mode.as_str(),
                         "disable" | "prefer" | "require" | "verify-ca" | "verify-full"
                     ),
-                    InvalidUriSslModeSnafu
+                    InvalidConnectionUriSnafu {
+                        reason: "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
+                    }
                 );
-                ssl_mode = value.to_string();
             }
-            Some(("sslrootcert", value)) => {
-                let path = percent_decode_str(value)
-                    .decode_utf8()
-                    .ok()
-                    .context(InvalidRootCertPathSnafu { path: value })?;
-                ssl_rootcert_path = Some(path.into_owned());
+            "sslrootcert" => ssl_rootcert_path = Some(decode(value)?.into_owned()),
+            // libpq replaces the host or port before the path; `Config` would add another one.
+            "host" | "port" if has_host => {
+                return InvalidConnectionUriSnafu {
+                    reason: "it has a host, and a `host` or `port` parameter as well. Write both as `host:port` before the database name.",
+                }
+                .fail();
             }
             _ => kept.push(param),
         }
@@ -1879,6 +1897,19 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 "verify-ca",
                 Some("/ca dir/ca.pem"),
             ),
+            // Names and values are escaped, and the last of two values counts, as in libpq.
+            (
+                "postgresql://u:p@h/db?sslmode=disable&ssl%6dode=verify%2Dca",
+                "postgresql://u:p@h/db",
+                "verify-ca",
+                None,
+            ),
+            (
+                "postgresql:///db?host=h&port=5433&user=u",
+                "postgresql:///db?host=h&port=5433&user=u",
+                "verify-full",
+                None,
+            ),
             // The password holds a `?` and what looks like a parameter.
             (
                 "postgresql://u:p?sslmode=disable&x@h/db?sslmode=require",
@@ -1935,31 +1966,32 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         assert!(!secret.contains("hunter"), "{secret}");
     }
 
-    /// Such a password used as it is would put `ter2` into the host, and so into errors.
     #[test]
-    fn a_connection_uri_refuses_an_unescaped_at_sign_without_repeating_it() {
-        for uri in [
-            "postgresql://u:hun@ter2@h/db",
-            "postgresql://u:hun@ter2@h/db?sslmode=disable",
-            "postgresql://u:hun@te/r2@h/db",
-            "postgresql://u:hun@t?sslrootcert=er2@h/db",
+    fn a_connection_uri_is_refused_without_repeating_it() {
+        const AT_SIGN: &str =
+            "a password or another value in it contains an unescaped `@`. Write it as `%40`.";
+        const MODE: &str = "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`.";
+        const HOST: &str = "it has a host, and a `host` or `port` parameter as well. Write both as `host:port` before the database name.";
+        for (uri, reason) in [
+            // Used as they are, these would put the end of the password into an error.
+            ("postgresql://u:hun@ter2@h/db", AT_SIGN),
+            ("postgresql://u:hun@ter2@h/db?sslmode=disable", AT_SIGN),
+            ("postgresql://u:hun@te/r2@h/db", AT_SIGN),
+            ("postgresql://u:hun@t?sslrootcert=er2@h/db", AT_SIGN),
+            ("postgresql://u:p@h/db?sslmode=verify_full", MODE),
+            ("postgresql://u:p@h/db?sslmode=Verify-Full", MODE),
+            ("postgresql://u:p@h/db?sslmode=allow", MODE),
+            ("postgresql://u:p@h/db?sslmode=", MODE),
+            ("postgresql://u:p@h/db?sslmode=disable&ssl%6dode=no", MODE),
+            ("postgresql://u:p@old/db?host=new", HOST),
+            ("postgresql://u:p@old?h%6fst=new", HOST),
+            ("postgresql://old/db?port=5433", HOST),
         ] {
-            let err = split_uri_tls_params(uri).expect_err("the password is cut");
+            let err = split_uri_tls_params(uri).expect_err(uri);
             assert_eq!(
                 err.to_string(),
-                "Invalid connection string: a password or another value in it contains an unescaped `@`. Write it as `%40`."
-            );
-        }
-    }
-
-    #[test]
-    fn a_connection_uri_refuses_an_unknown_sslmode_without_repeating_it() {
-        for mode in ["verify_full", "Verify-Full", "", "allow"] {
-            let err = split_uri_tls_params(&format!("postgresql://u:hunter2@h/db?sslmode={mode}"))
-                .expect_err("the mode is not one the pool has");
-            assert_eq!(
-                err.to_string(),
-                "Invalid `sslmode` in the connection string. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
+                format!("Invalid connection string: {reason}"),
+                "{uri}"
             );
         }
     }
