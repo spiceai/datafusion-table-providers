@@ -800,8 +800,7 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
     let mut ssl_rootcert_path = None;
 
     // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
-    let scheme = uri.find("://").map_or(0, |at| at + 3);
-    let authority = uri.find('@').map_or(scheme, |at| at + 1);
+    let authority = uri.find('@').map_or(0, |at| at + 1);
     // A second `@` may be one of the password, whose end would then be read as the host or a
     // parameter, and errors name those.
     ensure!(
@@ -814,7 +813,6 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
     let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
         return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
     };
-    let has_host = !matches!(uri.as_bytes()[authority], b'/' | b'?');
 
     let decode = |text| {
         percent_decode_str(text)
@@ -824,6 +822,7 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
                 reason: "a parameter in it is not UTF-8 text.",
             })
     };
+    let mut has_hostaddr = false;
     let mut kept = Vec::new();
     for param in uri[query + 1..].split('&') {
         let Some((name, value)) = param.split_once('=') else {
@@ -844,14 +843,23 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
                 );
             }
             "sslrootcert" => ssl_rootcert_path = Some(decode(value)?.into_owned()),
-            // libpq replaces the host or port before the path; `Config` would add another one.
-            "host" | "port" if has_host => {
+            // libpq takes the last of several and splits a list of hosts; `Config` adds each
+            // to the others and splits nothing.
+            "host" | "port" => {
                 return InvalidConnectionUriSnafu {
-                    reason: "it has a host, and a `host` or `port` parameter as well. Write both as `host:port` before the database name.",
+                    reason: "it has a `host` or `port` parameter. Write them as `host:port` before the database name.",
+                }.fail();
+            }
+            "hostaddr" if has_hostaddr => {
+                return InvalidConnectionUriSnafu {
+                    reason: "it has more than one `hostaddr`.",
                 }
                 .fail();
             }
-            _ => kept.push(param),
+            name => {
+                has_hostaddr |= name == "hostaddr";
+                kept.push(param);
+            }
         }
     }
 
@@ -1905,8 +1913,8 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 None,
             ),
             (
-                "postgresql:///db?host=h&port=5433&user=u",
-                "postgresql:///db?host=h&port=5433&user=u",
+                "postgresql://h:5433/db?user=u&hostaddr=10.0.0.1",
+                "postgresql://h:5433/db?user=u&hostaddr=10.0.0.1",
                 "verify-full",
                 None,
             ),
@@ -1971,7 +1979,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         const AT_SIGN: &str =
             "a password or another value in it contains an unescaped `@`. Write it as `%40`.";
         const MODE: &str = "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`.";
-        const HOST: &str = "it has a host, and a `host` or `port` parameter as well. Write both as `host:port` before the database name.";
+        const HOST: &str = "it has a `host` or `port` parameter. Write them as `host:port` before the database name.";
         for (uri, reason) in [
             // Used as they are, these would put the end of the password into an error.
             ("postgresql://u:hun@ter2@h/db", AT_SIGN),
@@ -1986,6 +1994,11 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             ("postgresql://u:p@old/db?host=new", HOST),
             ("postgresql://u:p@old?h%6fst=new", HOST),
             ("postgresql://old/db?port=5433", HOST),
+            ("postgresql:///db?host=a,b", HOST),
+            (
+                "postgresql://h/db?hostaddr=10.0.0.1&host%61ddr=10.0.0.2",
+                "it has more than one `hostaddr`.",
+            ),
         ] {
             let err = split_uri_tls_params(uri).expect_err(uri);
             assert_eq!(
