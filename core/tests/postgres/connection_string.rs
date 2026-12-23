@@ -62,6 +62,8 @@ async fn a_pool_connects_with_a_uri_or_key_value_pairs() {
         .await
         .expect("roles");
 
+    // Nothing listens on a port that was just free. Each host has its own port.
+    let down = crate::get_random_port();
     let symbols = "cs%20symbols:p%40s%3As%2Fw%3Fd%20%25%3D%26";
     for (connection_string, user) in [
         (
@@ -76,6 +78,14 @@ async fn a_pool_connects_with_a_uri_or_key_value_pairs() {
             format!("postgres://{symbols}@localhost:{port}/postgres?connect_timeout=5&sslmode=prefer"),
             "cs symbols",
         ),
+        (
+            format!("postgresql://cs_equals:ab=cd==@localhost:{down},localhost:{port}/postgres?sslmode=disable"),
+            "cs_equals",
+        ),
+        (
+            format!("postgresql://cs_equals:ab=cd==@localhost:{port},localhost:{down}/postgres?sslmode=disable"),
+            "cs_equals",
+        ),
     ] {
         let pool = PostgresConnectionPool::new(params(&connection_string))
             .await
@@ -86,6 +96,16 @@ async fn a_pool_connects_with_a_uri_or_key_value_pairs() {
             "{connection_string}"
         );
     }
+
+    let unreachable =
+        format!("postgresql://cs_equals:ab=cd==@localhost:{down}/postgres?sslmode=disable");
+    let err = PostgresConnectionPool::new(params(&unreachable))
+        .await
+        .expect_err("no host is up");
+    assert!(
+        matches!(&err, Error::InvalidHostOrPortError { port, .. } if usize::from(*port) == down),
+        "{err}"
+    );
 
     let wrong = format!("postgresql://cs_equals:wrong@localhost:{port}/postgres?sslmode=disable");
     let err = PostgresConnectionPool::new(params(&wrong))

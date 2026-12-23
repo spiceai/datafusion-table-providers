@@ -98,6 +98,11 @@ pub enum Error {
     InvalidUriSslModeError,
 
     #[snafu(display(
+        "Invalid connection string: a user name, password or database name in it contains an unescaped `@`. Write it as `%40`."
+    ))]
+    UnescapedAtSignError,
+
+    #[snafu(display(
         "Invalid root certificate path: {path}. Ensure it points to a valid root certificate, or provide inline PEM content."
     ))]
     InvalidRootCertPathError { path: String },
@@ -800,7 +805,13 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
 
     // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
     let authority = uri.find('@').map_or(0, |at| at + 1);
-    let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
+    let query = uri[authority..].find('?').map(|at| authority + at);
+    // A second `@` leaves the end of the password in the host, which connection errors name.
+    ensure!(
+        !uri[authority..query.unwrap_or(uri.len())].contains('@'),
+        UnescapedAtSignSnafu
+    );
+    let Some(query) = query else {
         return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
     };
 
@@ -997,18 +1008,31 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
     }
 }
 
+/// Checks that one of the hosts is reachable, so that the error can name a wrong host or port.
+///
+/// [`Config::connect`] tries the hosts in turn, each on its own port or all on the only one,
+/// so one that is down is no error while another is up.
 async fn verify_postgres_config(config: &Config) -> Result<()> {
-    for host in config.get_hosts() {
-        for port in config.get_ports() {
-            if let Host::Tcp(host) = host {
-                verify_ns_lookup_and_tcp_connect(host, *port)
-                    .await
-                    .context(InvalidHostOrPortSnafu { host, port: *port })?;
+    let ports = config.get_ports();
+    let mut unreachable = None;
+    for (i, host) in config.get_hosts().iter().enumerate() {
+        let port = if ports.len() == 1 { 0 } else { i };
+        let (Host::Tcp(host), Some(&port)) = (host, ports.get(port)) else {
+            return Ok(());
+        };
+        match verify_ns_lookup_and_tcp_connect(host, port).await {
+            Ok(()) => return Ok(()),
+            Err(source) => {
+                unreachable.get_or_insert(Error::InvalidHostOrPortError {
+                    source,
+                    host: host.clone(),
+                    port,
+                });
             }
         }
     }
 
-    Ok(())
+    unreachable.map_or(Ok(()), Err)
 }
 
 async fn load_root_certs(sslrootcert: &str) -> Result<Vec<Certificate>> {
@@ -1856,6 +1880,22 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             Config::from_str(&actual).expect("Config accepts what is left");
         }
         assert!(!is_connection_uri("host=postgresql://h user=u"));
+    }
+
+    /// Such a password used as it is would put `ter2` into the host, and so into errors.
+    #[test]
+    fn a_connection_uri_refuses_an_unescaped_at_sign_without_repeating_it() {
+        for uri in [
+            "postgresql://u:hun@ter2@h/db",
+            "postgresql://u:hun@ter2@h/db?sslmode=disable",
+            "postgresql://u:hun@te/r2@h/db",
+        ] {
+            let err = split_uri_tls_params(uri).expect_err("the password is cut");
+            assert_eq!(
+                err.to_string(),
+                "Invalid connection string: a user name, password or database name in it contains an unescaped `@`. Write it as `%40`."
+            );
+        }
     }
 
     #[test]
