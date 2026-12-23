@@ -98,7 +98,7 @@ pub enum Error {
     InvalidUriSslModeError,
 
     #[snafu(display(
-        "Invalid connection string: a user name, password or database name in it contains an unescaped `@`. Write it as `%40`."
+        "Invalid connection string: a password or another value in it contains an unescaped `@`. Write it as `%40`."
     ))]
     UnescapedAtSignError,
 
@@ -805,13 +805,10 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
 
     // As in `Config`, the user and password end at the first `@`, and may contain a `?`.
     let authority = uri.find('@').map_or(0, |at| at + 1);
-    let query = uri[authority..].find('?').map(|at| authority + at);
-    // A second `@` leaves the end of the password in the host, which connection errors name.
-    ensure!(
-        !uri[authority..query.unwrap_or(uri.len())].contains('@'),
-        UnescapedAtSignSnafu
-    );
-    let Some(query) = query else {
+    // A second `@` may be one of the password, whose end would then be read as the host or a
+    // parameter, and errors name those.
+    ensure!(!uri[authority..].contains('@'), UnescapedAtSignSnafu);
+    let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
         return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
     };
 
@@ -847,19 +844,28 @@ fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
     Ok((stripped, ssl_mode, ssl_rootcert_path))
 }
 
+/// Names what a pool connects to. Tables of pools with the same name are joined in one
+/// query on one of the pools, so it covers every setting that picks the server or the
+/// tables a name refers to.
 fn get_join_context(config: &Config) -> JoinPushDown {
     let mut join_push_context_str = String::new();
     for host in config.get_hosts() {
         join_push_context_str.push_str(&format!("host={host:?},"));
     }
-    if !config.get_ports().is_empty() {
-        join_push_context_str.push_str(&format!("port={port},", port = config.get_ports()[0]));
+    for address in config.get_hostaddrs() {
+        join_push_context_str.push_str(&format!("hostaddr={address},"));
+    }
+    for port in config.get_ports() {
+        join_push_context_str.push_str(&format!("port={port},"));
     }
     if let Some(dbname) = config.get_dbname() {
         join_push_context_str.push_str(&format!("db={dbname},"));
     }
     if let Some(user) = config.get_user() {
         join_push_context_str.push_str(&format!("user={user},"));
+    }
+    if let Some(options) = config.get_options() {
+        join_push_context_str.push_str(&format!("options={options},"));
     }
 
     JoinPushDown::AllowedFor(join_push_context_str)
@@ -1882,6 +1888,35 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         assert!(!is_connection_uri("host=postgresql://h user=u"));
     }
 
+    /// Pools with the same join context run a join on one of them, so two that may reach
+    /// different tables must not have the same one.
+    #[test]
+    fn a_join_context_covers_every_setting_that_picks_the_tables() {
+        let context = |uri: &str| {
+            let config = Config::from_str(uri).expect("a valid URI");
+            match get_join_context(&config) {
+                JoinPushDown::AllowedFor(context) => context,
+                JoinPushDown::Disallow => panic!("{uri}"),
+            }
+        };
+        assert_eq!(
+            context("postgresql://u:p@h/db"),
+            context("postgresql://u:other@h:5432/db?connect_timeout=5")
+        );
+        let uris = [
+            "postgresql://u:p@a:1,b:2/db",
+            "postgresql://u:p@a:1,b:3/db",
+            "postgresql://u:p@a:1,c:2/db",
+            "postgresql://u:p@a:1/db",
+            "postgresql://u:p@a:1/db?hostaddr=10.0.0.1",
+            "postgresql://u:p@a:1/db?hostaddr=10.0.0.2",
+            "postgresql://u:p@a:1/db?options=-csearch_path%3Dx",
+            "postgresql://u:p@a:1/db?options=-csearch_path%3Dy",
+        ];
+        let contexts: std::collections::HashSet<_> = uris.iter().map(|uri| context(uri)).collect();
+        assert_eq!(contexts.len(), uris.len(), "{contexts:?}");
+    }
+
     /// Such a password used as it is would put `ter2` into the host, and so into errors.
     #[test]
     fn a_connection_uri_refuses_an_unescaped_at_sign_without_repeating_it() {
@@ -1889,11 +1924,12 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             "postgresql://u:hun@ter2@h/db",
             "postgresql://u:hun@ter2@h/db?sslmode=disable",
             "postgresql://u:hun@te/r2@h/db",
+            "postgresql://u:hun@t?sslrootcert=er2@h/db",
         ] {
             let err = split_uri_tls_params(uri).expect_err("the password is cut");
             assert_eq!(
                 err.to_string(),
-                "Invalid connection string: a user name, password or database name in it contains an unescaped `@`. Write it as `%40`."
+                "Invalid connection string: a password or another value in it contains an unescaped `@`. Write it as `%40`."
             );
         }
     }
