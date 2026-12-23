@@ -25,6 +25,7 @@ use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
 use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
+use sha2::{Digest, Sha256};
 use snafu::{prelude::*, ResultExt};
 use tokio::{
     runtime::Handle,
@@ -865,7 +866,9 @@ fn get_join_context(config: &Config) -> JoinPushDown {
         join_push_context_str.push_str(&format!("user={user:?},"));
     }
     if let Some(options) = config.get_options() {
-        join_push_context_str.push_str(&format!("options={options:?},"));
+        // `EXPLAIN` prints the name, and an option may hold a secret of the application.
+        let digest = Sha256::digest(options.as_bytes());
+        join_push_context_str.push_str(&format!("options={digest:x},"));
     }
     // A primary and its standbys may hold different rows at the same time.
     let session = config.get_target_session_attrs();
@@ -1927,6 +1930,9 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         ];
         let contexts: std::collections::HashSet<_> = uris.iter().map(|uri| context(uri)).collect();
         assert_eq!(contexts.len(), uris.len(), "{contexts:?}");
+
+        let secret = context("postgresql://u:hunter2@h/db?options=-capp.token%3Dhunter3");
+        assert!(!secret.contains("hunter"), "{secret}");
     }
 
     /// Such a password used as it is would put `ter2` into the host, and so into errors.
