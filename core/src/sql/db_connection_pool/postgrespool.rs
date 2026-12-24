@@ -1339,6 +1339,8 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         open: std::sync::atomic::AtomicUsize,
         /// How many connections were asked for.
         attempts: std::sync::atomic::AtomicUsize,
+        /// How many connections were refused for want of a slot.
+        refused: std::sync::atomic::AtomicUsize,
         /// The error for a connection there is no slot for.
         refusal: (&'static str, &'static str),
         /// How long the server takes to answer, in milliseconds.
@@ -1362,6 +1364,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 slots: slots.into(),
                 open: 0.into(),
                 attempts: 0.into(),
+                refused: 0.into(),
                 refusal,
                 latency: 0.into(),
                 stalls: 0.into(),
@@ -1401,6 +1404,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 (open < self.slots.load(SeqCst)).then_some(open + 1)
             });
             if slot.is_err() {
+                self.refused.fetch_add(1, SeqCst);
                 let (code, message) = self.refusal;
                 let fields = format!("SFATAL\0VFATAL\0C{code}\0M{message}\0\0");
                 socket.write_u8(b'E').await?;
@@ -1746,8 +1750,10 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             manager.connection_timeout = timeout;
             let started = Instant::now();
             let (pool, ()) = tokio::join!(build_pool(builder, manager), async {
+                // An attempt counts before the server looks for a slot, so a slot freed at the
+                // second attempt could go to it, and the third would be refused.
                 server
-                    .until("two attempts", |server| server.attempts() == 2)
+                    .until("two refusals", |server| server.refused.load(SeqCst) == 2)
                     .await;
                 server.slots.store(free_slots, SeqCst);
                 if free_slots == 1 {
