@@ -16,12 +16,18 @@ use crate::util::supported_functions::contains_unsupported_functions;
 use crate::util::zoned_timestamps::{holds_at_time_zone, ZonedTimestamps};
 use datafusion::{
     arrow::datatypes::SchemaRef,
-    common::{tree_node::TreeNodeRecursion, TableReference},
+    common::{
+        tree_node::{TreeNode, TreeNodeRecursion},
+        TableReference,
+    },
     error::{DataFusionError, Result as DataFusionResult},
-    logical_expr::LogicalPlan,
+    logical_expr::{Expr, LogicalPlan},
     optimizer::OptimizerRule,
     physical_plan::{stream::RecordBatchStreamAdapter, SendableRecordBatchStream},
-    sql::unparser::dialect::{DefaultDialect, Dialect},
+    sql::unparser::{
+        dialect::{DefaultDialect, Dialect},
+        Unparser,
+    },
 };
 
 impl<T, P> SqlTable<T, P> {
@@ -93,6 +99,8 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
         // Fail safe: if the support check itself errors, treat the plan as
         // containing unsupported functions (i.e. do not federate) so we never
         // unparse a plan the remote can't handle.
+        //
+        // The unparser is asked last, as it is the only check that writes SQL.
         !contains_what_only_datafusion_runs(plan)
             && self.function_support.as_ref().is_none_or(|func_supp| {
                 !contains_unsupported_functions(plan, func_supp).unwrap_or(true)
@@ -101,6 +109,7 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
                 .zoned_timestamps
                 .as_ref()
                 .is_none_or(|zoned| zoned.supports_plan(plan))
+            && !holds_unwritable_array_comparison(plan, self.dialect().as_ref())
     }
 
     /// Runs on a whole candidate plan before [`Self::can_execute_plan`] sees it.
@@ -170,6 +179,43 @@ pub(crate) fn contains_what_only_datafusion_runs(plan: &LogicalPlan) -> bool {
     found || walked.is_err()
 }
 
+/// How the unparser names what it refuses: both kinds of its message start so.
+const ARRAY_COMPARISON_REFUSAL: &str = "= ANY or <> ALL over an array";
+
+/// Whether `plan` holds an `= ANY` or `<> ALL` over an array (both are calls of
+/// `array_eq_any`) that the unparser refuses to write for `dialect`.
+///
+/// The unparser decides this from the whole plan, so no check of one call can. Without this,
+/// the plan is federated and the refusal fails the query when its SQL is written. Only plans
+/// with such a call pay for the SQL: `DataFusion` runs what is refused here.
+///
+/// Other failures to write SQL do not count: the federation also asks about a node that has
+/// no SQL on its own, such as an `Unnest`, and has it inside the plan above.
+pub(crate) fn holds_unwritable_array_comparison(plan: &LogicalPlan, dialect: &dyn Dialect) -> bool {
+    let mut found = false;
+    let walked = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            found = expr.exists(|e| {
+                Ok(matches!(e, Expr::ScalarFunction(f) if f.func.name() == "array_eq_any"))
+            })?;
+            Ok(if found {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    (found || walked.is_err())
+        && Unparser::new(dialect)
+            .plan_to_sql(plan)
+            .is_err_and(|e| e.to_string().contains(ARRAY_COMPARISON_REFUSAL))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{any::Any, error::Error};
@@ -177,7 +223,12 @@ mod tests {
     use datafusion::{
         arrow::datatypes::{DataType, Field, Schema},
         common::DFSchema,
-        logical_expr::{builder::LogicalTableSource, col, lit, Expr, LogicalPlanBuilder},
+        logical_expr::{
+            builder::LogicalTableSource, col, exists, lit, ColumnarValue, LogicalPlanBuilder,
+            ScalarUDF, Volatility,
+        },
+        prelude::create_udf,
+        sql::sqlparser::ast,
     };
 
     use crate::{
@@ -282,6 +333,97 @@ mod tests {
         let plan = filter_plan(col("val").like(lit("u%")));
 
         assert!(SQLExecutor::can_execute_plan(&test_table(), &plan));
+    }
+
+    /// A call of the given name. The pinned `DataFusion` need not have `array_eq_any`.
+    fn call(name: &str) -> Expr {
+        let udf: ScalarUDF = create_udf(
+            name,
+            vec![DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| Err(DataFusionError::Internal("not run".to_string()))),
+        );
+        udf.call(vec![col("val")])
+    }
+
+    /// A dialect that fails with `error` on calls of `name`. The pinned `DataFusion` does
+    /// not refuse any array itself.
+    struct Refusing {
+        name: &'static str,
+        error: &'static str,
+    }
+
+    impl Dialect for Refusing {
+        fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+            None
+        }
+
+        fn scalar_function_to_sql_overrides(
+            &self,
+            _unparser: &Unparser,
+            func_name: &str,
+            _args: &[Expr],
+        ) -> DataFusionResult<Option<ast::Expr>> {
+            if func_name == self.name {
+                return Err(DataFusionError::NotImplemented(self.error.to_string()));
+            }
+            Ok(None)
+        }
+    }
+
+    fn table_refusing(
+        name: &'static str,
+        error: &'static str,
+    ) -> SqlTable<(), &'static dyn ToString> {
+        test_table().with_dialect(Arc::new(Refusing { name, error }))
+    }
+
+    const REFUSED: &str = "= ANY or <> ALL over an array of arrays";
+    const REFUSED_FOR_ORIGIN: &str = "= ANY or <> ALL over an array that is made with array_has, \
+        which can return another array in the engine that this SQL is for";
+
+    #[test]
+    fn array_comparison_the_unparser_refuses_is_not_federated() {
+        let filter = filter_plan(call("array_eq_any"));
+        let negated = filter_plan(!call("array_eq_any"));
+        let in_subquery = filter_plan(exists(Arc::new(filter.clone())));
+
+        for error in [REFUSED, REFUSED_FOR_ORIGIN] {
+            let table = table_refusing("array_eq_any", error);
+            for plan in [&filter, &negated, &in_subquery] {
+                assert!(
+                    !SQLExecutor::can_execute_plan(&table, plan),
+                    "{error}: {plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn array_comparison_the_unparser_writes_is_federated() {
+        let plan = filter_plan(call("array_eq_any"));
+
+        assert!(SQLExecutor::can_execute_plan(&test_table(), &plan));
+    }
+
+    #[test]
+    fn array_comparison_with_no_sql_for_another_reason_is_federated() {
+        let plan = filter_plan(call("array_eq_any"));
+        let table = table_refusing("array_eq_any", "Unsupported operator: Unnest");
+
+        assert!(SQLExecutor::can_execute_plan(&table, &plan));
+    }
+
+    /// Only a plan with an array comparison is refused for what the unparser says.
+    #[test]
+    fn plan_without_an_array_comparison_is_federated() {
+        let plan = filter_plan(call("another_function"));
+
+        assert!(SQLExecutor::can_execute_plan(
+            &table_refusing("another_function", REFUSED),
+            &plan
+        ));
     }
 
     /// A federated scan takes a sort exactly when the table's own scan does: an

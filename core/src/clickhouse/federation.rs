@@ -1,6 +1,8 @@
 use crate::sql::db_connection_pool::dbconnection::{get_schema, Error as DbError};
 use crate::sql::db_connection_pool::{DbConnectionPool, JoinPushDown};
-use crate::sql::sql_provider_datafusion::federation::contains_what_only_datafusion_runs;
+use crate::sql::sql_provider_datafusion::federation::{
+    contains_what_only_datafusion_runs, holds_unwritable_array_comparison,
+};
 use crate::sql::sql_provider_datafusion::{get_stream, to_execution_error};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -68,6 +70,7 @@ impl SQLExecutor for ClickHouseTable {
 
     fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
         !contains_what_only_datafusion_runs(plan)
+            && !holds_unwritable_array_comparison(plan, self.dialect().as_ref())
     }
 
     fn ast_analyzer(&self) -> Option<AstAnalyzer> {
