@@ -24,21 +24,11 @@ use datafusion::{
     logical_expr::{Expr, LogicalPlan},
     optimizer::OptimizerRule,
     physical_plan::{stream::RecordBatchStreamAdapter, SendableRecordBatchStream},
-    sql::unparser::{
-        dialect::{DefaultDialect, Dialect},
-        Unparser,
-    },
+    scalar::ScalarValue,
+    sql::unparser::{dialect::Dialect, Unparser},
 };
 
 impl<T, P> SqlTable<T, P> {
-    #[allow(dead_code)]
-    fn arc_dialect(&self) -> Arc<dyn Dialect + Send + Sync> {
-        match &self.dialect {
-            Some(dialect) => Arc::clone(dialect),
-            None => Arc::new(DefaultDialect {}),
-        }
-    }
-
     fn create_federated_table_source(self: Arc<Self>) -> Arc<dyn FederatedTableSource> {
         let table_reference = self.table_reference.clone();
         let schema = Arc::clone(&self.schema);
@@ -81,13 +71,9 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
         }
     }
 
-    /// Return the provided [`Dialect`], defaulting to [`DefaultDialect`].
+    /// The same dialect as the table's own scan, see [`SqlTable::dialect_arc`].
     fn dialect(&self) -> Arc<dyn Dialect> {
-        let Some(ref dialect) = self.dialect else {
-            // TODO: Derive default from [`SQLExecutor::engine`].
-            return Arc::new(DefaultDialect {});
-        };
-        Arc::clone(dialect) as Arc<_>
+        self.dialect_arc()
     }
 
     fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
@@ -109,7 +95,7 @@ impl<T, P> SQLExecutor for SqlTable<T, P> {
                 .zoned_timestamps
                 .as_ref()
                 .is_none_or(|zoned| zoned.supports_plan(plan))
-            && !holds_unwritable_array_comparison(plan, self.dialect().as_ref())
+            && !holds_refused_array(plan, self.dialect().as_ref())
     }
 
     /// Runs on a whole candidate plan before [`Self::can_execute_plan`] sees it.
@@ -179,25 +165,53 @@ pub(crate) fn contains_what_only_datafusion_runs(plan: &LogicalPlan) -> bool {
     found || walked.is_err()
 }
 
-/// How the unparser names what it refuses: both kinds of its message start so.
-const ARRAY_COMPARISON_REFUSAL: &str = "= ANY or <> ALL over an array";
+/// How each refusal of an array by the unparser starts. The `DataFusion` fork keeps this text
+/// for this check and can change only what follows it.
+const ARRAY_REFUSAL: &str = "= ANY or <> ALL over an array";
 
-/// Whether `plan` holds an `= ANY` or `<> ALL` over an array (both are calls of
-/// `array_eq_any`) that the unparser refuses to write for `dialect`.
+/// Whether the unparser can refuse `expr` with [`ARRAY_REFUSAL`]. This only selects the plans
+/// that are worth writing as SQL to find out.
+///
+/// The list is that of the calls of `array_refusal` in the `DataFusion` fork
+/// (`datafusion/sql/src/unparser`, and the row on `= ANY` in its `SPICE_PATCHES.md`). Refused
+/// in some engine without a comparison beside them are `generate_series`, an empty array, and
+/// `array_has` and `array_length` of a volatile argument. Every other refusal needs an
+/// `= ANY` or `<> ALL` over an array in the plan, and both are calls of `array_eq_any`.
+fn can_be_refused(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarFunction(f) => match f.func.name() {
+            "array_eq_any" | "array_has" | "array_length" | "generate_series" => true,
+            "make_array" => f.args.is_empty(),
+            _ => false,
+        },
+        // It can be empty or hold an empty array, and `UNNEST` of a NULL one is written as empty.
+        Expr::Literal(value, _) => matches!(
+            value,
+            ScalarValue::List(_)
+                | ScalarValue::LargeList(_)
+                | ScalarValue::FixedSizeList(_)
+                | ScalarValue::ListView(_)
+                | ScalarValue::LargeListView(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `plan` holds an array, or a comparison with one, that the unparser refuses to
+/// write for `dialect`.
 ///
 /// The unparser decides this from the whole plan, so no check of one call can. Without this,
 /// the plan is federated and the refusal fails the query when its SQL is written. Only plans
-/// with such a call pay for the SQL: `DataFusion` runs what is refused here.
+/// with something that [`can_be_refused`] pay for the SQL: `DataFusion` runs what is refused
+/// here.
 ///
 /// Other failures to write SQL do not count: the federation also asks about a node that has
 /// no SQL on its own, such as an `Unnest`, and has it inside the plan above.
-pub(crate) fn holds_unwritable_array_comparison(plan: &LogicalPlan, dialect: &dyn Dialect) -> bool {
+pub(crate) fn holds_refused_array(plan: &LogicalPlan, dialect: &dyn Dialect) -> bool {
     let mut found = false;
     let walked = plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
-            found = expr.exists(|e| {
-                Ok(matches!(e, Expr::ScalarFunction(f) if f.func.name() == "array_eq_any"))
-            })?;
+            found = expr.exists(|e| Ok(can_be_refused(e)))?;
             Ok(if found {
                 TreeNodeRecursion::Stop
             } else {
@@ -213,7 +227,70 @@ pub(crate) fn holds_unwritable_array_comparison(plan: &LogicalPlan, dialect: &dy
     (found || walked.is_err())
         && Unparser::new(dialect)
             .plan_to_sql(plan)
-            .is_err_and(|e| e.to_string().contains(ARRAY_COMPARISON_REFUSAL))
+            .is_err_and(|e| e.to_string().contains(ARRAY_REFUSAL))
+}
+
+/// Plans that the tests of each executor share.
+#[cfg(test)]
+pub(crate) mod test_plans {
+    use datafusion::{
+        arrow::datatypes::{DataType, Field, Schema},
+        logical_expr::{
+            builder::LogicalTableSource, col, lit, ColumnarValue, LogicalPlanBuilder, Volatility,
+        },
+        prelude::create_udf,
+    };
+
+    use super::*;
+
+    /// `x = ANY (a)`. The pinned `DataFusion` need not have `array_eq_any`.
+    pub(crate) fn eq_any() -> Expr {
+        create_udf(
+            "array_eq_any",
+            vec![DataType::new_list(DataType::Int64, true), DataType::Int64],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| Err(DataFusionError::Internal("not run".to_string()))),
+        )
+        .call(vec![col("a"), col("x")])
+    }
+
+    pub(crate) fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("a", DataType::new_list(DataType::Int64, true), true),
+        ]))
+    }
+
+    fn filtered(predicate: Expr) -> LogicalPlan {
+        LogicalPlanBuilder::scan("t", Arc::new(LogicalTableSource::new(schema())), None)
+            .and_then(|scan| scan.filter(predicate))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("plan")
+    }
+
+    /// A dialect that says nothing about its engine's arrays.
+    struct Silent;
+
+    impl Dialect for Silent {
+        fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+            None
+        }
+    }
+
+    /// `DataFusion` refuses an array comparison for a dialect that says nothing about arrays,
+    /// from the revision of the fork that has the refusal. `executor` has to do the same, and
+    /// to federate a plan without one.
+    pub(crate) fn assert_is_not_taken_for_datafusion(executor: &dyn SQLExecutor, name: &str) {
+        let any = filtered(eq_any());
+        assert_eq!(
+            executor.can_execute_plan(&any),
+            !holds_refused_array(&any, &Silent),
+            "{name}: {any}"
+        );
+        let plain = filtered(col("x").gt(lit(1_i64)));
+        assert!(executor.can_execute_plan(&plain), "{name}: {plain}");
+    }
 }
 
 #[cfg(test)]
@@ -228,11 +305,14 @@ mod tests {
             ScalarUDF, Volatility,
         },
         prelude::create_udf,
-        sql::sqlparser::ast,
+        sql::{sqlparser::ast, unparser::dialect::DefaultDialect},
     };
 
     use crate::{
-        sql::db_connection_pool::{dbconnection::DbConnection, DbConnectionPool, JoinPushDown},
+        sql::{
+            db_connection_pool::{dbconnection::DbConnection, DbConnectionPool, JoinPushDown},
+            sql_provider_datafusion::expr::Engine,
+        },
         util::supported_functions::FunctionSupport,
     };
 
@@ -403,19 +483,80 @@ mod tests {
     #[test]
     fn array_comparison_the_unparser_writes_is_federated() {
         let plan = filter_plan(call("array_eq_any"));
-
-        assert!(SQLExecutor::can_execute_plan(&test_table(), &plan));
-    }
-
-    #[test]
-    fn array_comparison_with_no_sql_for_another_reason_is_federated() {
-        let plan = filter_plan(call("array_eq_any"));
-        let table = table_refusing("array_eq_any", "Unsupported operator: Unnest");
+        let table = test_table().with_dialect(Arc::new(DefaultDialect {}));
 
         assert!(SQLExecutor::can_execute_plan(&table, &plan));
     }
 
-    /// Only a plan with an array comparison is refused for what the unparser says.
+    #[test]
+    fn array_with_no_sql_for_another_reason_is_federated() {
+        let plan = filter_plan(call("generate_series"));
+        let table = table_refusing("generate_series", "Unsupported operator: Unnest");
+
+        assert!(SQLExecutor::can_execute_plan(&table, &plan));
+    }
+
+    /// What the unparser refuses for `PostgreSQL` without a comparison beside it.
+    #[test]
+    fn array_the_unparser_refuses_without_a_comparison_is_not_federated() {
+        const REFUSED_ALONE: &str = "= ANY or <> ALL over an array, or generate_series as an \
+            array in PostgreSQL, which returns a row for each element";
+
+        for name in ["generate_series", "array_has", "array_length"] {
+            let table = table_refusing(name, REFUSED_ALONE);
+            let refused = filter_plan(call(name));
+            assert!(
+                !SQLExecutor::can_execute_plan(&table, &refused),
+                "{refused}"
+            );
+            let plain = filter_plan(col("id").gt(lit(1)));
+            assert!(SQLExecutor::can_execute_plan(&table, &plain), "{plain}");
+        }
+    }
+
+    /// The simplifier makes a literal of `[]`, and another array literal can hold one.
+    #[test]
+    fn empty_array_can_be_refused() {
+        let element = DataType::Int32;
+        let empty = ScalarValue::List(ScalarValue::new_list_nullable(&[], &element));
+        let make_array = |args: Vec<Expr>| {
+            let types = vec![DataType::Int32; args.len()];
+            create_udf(
+                "make_array",
+                types,
+                DataType::new_list(DataType::Int32, true),
+                Volatility::Immutable,
+                Arc::new(|_: &[ColumnarValue]| {
+                    Err(DataFusionError::Internal("not run".to_string()))
+                }),
+            )
+            .call(args)
+        };
+
+        assert!(can_be_refused(&lit(empty)));
+        assert!(can_be_refused(&make_array(vec![])));
+        assert!(!can_be_refused(&make_array(vec![col("id")])));
+        assert!(!can_be_refused(&lit(1)));
+    }
+
+    /// No engine is `DataFusion` unless the table is told so.
+    #[test]
+    fn array_comparison_for_an_engine_without_a_dialect_is_not_federated() {
+        let pool = Arc::new(MockDBPool)
+            as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+        for engine in [None, Some(Engine::Spark), Some(Engine::ODBC)] {
+            let table = SqlTable::new_with_schema("t", &pool, test_plans::schema(), "t", engine);
+            test_plans::assert_is_not_taken_for_datafusion(&table, &format!("{engine:?}"));
+            if let Some(engine) = engine {
+                test_plans::assert_is_not_taken_for_datafusion(
+                    &table.with_dialect(engine.dialect()),
+                    &format!("the dialect of {engine:?}"),
+                );
+            }
+        }
+    }
+
+    /// Only a plan with something the unparser can refuse is asked about.
     #[test]
     fn plan_without_an_array_comparison_is_federated() {
         let plan = filter_plan(call("another_function"));

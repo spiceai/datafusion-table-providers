@@ -361,12 +361,29 @@ impl<T, P> SqlTable<T, P> {
         self.zoned_timestamps.clone()
     }
 
-    /// Returns a cloneable Arc of the dialect for passing to SqlExec.
+    /// Returns a cloneable Arc of the dialect for passing to SqlExec, [`UnknownEngineDialect`]
+    /// if the table and its pool have none.
     pub fn dialect_arc(&self) -> Arc<dyn Dialect + Send + Sync> {
         match &self.dialect {
             Some(dialect) => Arc::clone(dialect),
-            None => Arc::new(DefaultDialect {}),
+            None => Arc::new(UnknownEngineDialect {}),
         }
+    }
+}
+
+/// The dialect for an engine that has none of its own here. It writes the SQL of
+/// [`DefaultDialect`], but does not say that the engine is `DataFusion`: `DefaultDialect`
+/// allows every `= ANY` and `<> ALL` over an array, and another engine can have another result
+/// for one, or no such comparison.
+///
+/// Everything but the quoting is left to the defaults of [`Dialect`], which claim nothing
+/// about the engine. Give a table [`DefaultDialect`] only when `DataFusion` runs its SQL.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnknownEngineDialect {}
+
+impl Dialect for UnknownEngineDialect {
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
+        DefaultDialect {}.identifier_quote_style(identifier)
     }
 }
 

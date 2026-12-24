@@ -69,7 +69,8 @@ impl<T, P> AdbcDBTable<T, P> {
     /// `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a table given that
     /// rule and no `dialect` writes in the `PostgreSQL` dialect, as the `PostgreSQL` table
     /// does. Any other table without a `dialect`, such as one on a server that only speaks
-    /// `PostgreSQL`'s protocol, writes in `DataFusion`'s default dialect.
+    /// `PostgreSQL`'s protocol, writes in the dialect of an unknown engine
+    /// ([`UnknownEngineDialect`](crate::sql::sql_provider_datafusion::UnknownEngineDialect)).
     pub fn new_with_schema(
         pool: &Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         schema: impl Into<SchemaRef>,
@@ -474,6 +475,26 @@ mod tests {
                 .to_string();
             assert!(sql.contains(expected), "{sql}");
         }
+    }
+
+    /// The driver of a table without a dialect can be for any engine.
+    #[cfg(feature = "adbc-federation")]
+    #[test]
+    fn array_comparison_without_a_dialect_is_not_federated() {
+        use crate::sql::sql_provider_datafusion::federation::test_plans;
+
+        let pool = Arc::new(MockDBPool {})
+            as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+        let table = AdbcDBTable::new_with_schema(
+            &pool,
+            test_plans::schema(),
+            TableReference::bare("t"),
+            None,
+            None,
+            None,
+            vec![],
+        );
+        test_plans::assert_is_not_taken_for_datafusion(&table, "adbc");
     }
 
     /// A table given the rule of `PostgreSQL`'s zoned timestamps and no dialect, as Spice

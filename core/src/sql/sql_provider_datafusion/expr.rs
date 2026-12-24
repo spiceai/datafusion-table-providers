@@ -7,10 +7,11 @@ use datafusion::{
     logical_expr::{BinaryExpr, Cast, Expr, Operator},
     scalar::ScalarValue,
     sql::unparser::dialect::{
-        DefaultDialect, Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect, SqliteDialect,
+        Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect, SqliteDialect,
     },
 };
 
+use super::UnknownEngineDialect;
 use crate::util::zoned_timestamps::{at_zone, is_at_time_zone, is_utc};
 
 pub const SECONDS_IN_DAY: i32 = 86_400;
@@ -59,7 +60,7 @@ impl Engine {
             Engine::Postgres => Arc::new(PostgreSqlDialect {}),
             Engine::MySQL => Arc::new(MySqlDialect {}),
             Engine::DuckDB => Arc::new(DuckDBDialect::new()),
-            Engine::Spark | Engine::ODBC => Arc::new(DefaultDialect {}),
+            Engine::Spark | Engine::ODBC => Arc::new(UnknownEngineDialect {}),
         }
     }
 }
