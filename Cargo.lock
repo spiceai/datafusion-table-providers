@@ -2236,6 +2236,7 @@ dependencies = [
  "once_cell",
  "parquet",
  "pem",
+ "percent-encoding",
  "postgres-native-tls",
  "prost",
  "r2d2",

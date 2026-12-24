@@ -16,10 +16,16 @@ use crate::{
 };
 use async_trait::async_trait;
 use bb8::ErrorSink;
-use bb8_postgres::tokio_postgres::{config::Host, types::ToSql, Config};
+use bb8_postgres::tokio_postgres::{
+    config::{Host, SslMode, TargetSessionAttrs},
+    types::ToSql,
+    Config,
+};
 use native_tls::{Certificate, TlsConnector};
+use percent_encoding::percent_decode_str;
 use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
+use sha2::{Digest, Sha256};
 use snafu::{prelude::*, ResultExt};
 use tokio::{
     runtime::Handle,
@@ -86,6 +92,10 @@ pub enum Error {
         host: String,
         port: u16,
     },
+
+    /// `reason` never repeats a part of the URI, which may hold a password.
+    #[snafu(display("Invalid connection string: {reason}"))]
+    InvalidConnectionUriError { reason: &'static str },
 
     #[snafu(display(
         "Invalid root certificate path: {path}. Ensure it points to a valid root certificate, or provide inline PEM content."
@@ -492,6 +502,8 @@ impl PostgresConnectionPool {
         // Remove the "pg_" prefix from the keys to keep backward compatibility
         let params = util::remove_prefix_from_hashmap_keys(params, "pg_");
 
+        // The connection string without the password and the TLS parameters. A URI
+        // keeps its password, which `Config` decodes.
         let mut connection_string = String::new();
         let mut ssl_mode = "verify-full".to_string();
         let mut ssl_rootcert: Option<String> = None;
@@ -501,7 +513,12 @@ impl PostgresConnectionPool {
             .get("connection_string")
             .map(SecretBox::expose_secret)
         {
-            let (str, mode, cert_path, password) = parse_connection_string(pg_connection_string);
+            let (str, mode, cert_path, password) = if is_connection_uri(pg_connection_string) {
+                let (uri, mode, cert_path) = split_uri_tls_params(pg_connection_string)?;
+                (uri, mode, cert_path, None)
+            } else {
+                parse_connection_string(pg_connection_string)
+            };
             connection_string = str;
             ssl_mode = mode;
             if password_provider.is_none() {
@@ -561,17 +578,18 @@ impl PostgresConnectionPool {
         }
 
         let mode = match ssl_mode.as_str() {
-            "disable" => "disable",
-            "prefer" => "prefer",
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
             // tokio_postgres supports only disable, require and prefer
-            _ => "require",
+            _ => SslMode::Require,
         };
 
-        // Password is never included in the connection string — it flows
-        // through the PasswordProvider on each connection instead.
-        connection_string.push_str(format!("sslmode={mode} ").as_str());
+        // A password provider, the caller's or the one that wraps the static password
+        // below, sets the password on each connection. Without one, `config` connects
+        // with the password of a URI, if it has any.
         let mut config =
             Config::from_str(connection_string.as_str()).context(ConnectionPoolSnafu)?;
+        config.ssl_mode(mode);
 
         if let Some(application_name) = params.get("application_name").map(SecretBox::expose_secret)
         {
@@ -740,8 +758,8 @@ fn parse_connection_string(
 
     let str_params: Vec<&str> = pg_connection_string.split_whitespace().collect();
     for param in str_params {
-        let param = param.split('=').collect::<Vec<&str>>();
-        if let (Some(&name), Some(&value)) = (param.first(), param.get(1)) {
+        // Only the first `=` separates: a value, such as a password, may contain more.
+        if let Some((name, value)) = param.split_once('=') {
             match name {
                 "sslmode" => {
                     ssl_mode = value.to_string();
@@ -762,19 +780,126 @@ fn parse_connection_string(
     (connection_string, ssl_mode, ssl_rootcert_path, password)
 }
 
+/// Whether a connection string is a [connection URI] rather than `key=value` pairs, by the
+/// schemes that libpq and [`Config`] accept.
+///
+/// [connection URI]: https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS
+fn is_connection_uri(connection_string: &str) -> bool {
+    let connection_string = connection_string.trim_start();
+    connection_string.starts_with("postgresql://") || connection_string.starts_with("postgres://")
+}
+
+/// Takes `sslmode` and `sslrootcert` out of a connection URI, and returns the URI without
+/// them, the TLS mode (`verify-full` when the URI has none), and the certificate path.
+///
+/// [`Config`] parses everything else, but it refuses `sslrootcert` and the `verify-*` modes.
+/// A URI that [`Config`] would read otherwise than libpq is refused.
+fn split_uri_tls_params(uri: &str) -> Result<(String, String, Option<String>)> {
+    let uri = uri.trim();
+    let mut ssl_mode = "verify-full".to_string();
+    let mut ssl_rootcert_path = None;
+
+    // Only the `@` that ends the user and password may be unescaped, and they hold no `/` or
+    // `?`. Otherwise a part of the password could be read as the host or a parameter, which
+    // errors name.
+    let scheme = uri.find("://").map_or(0, |at| at + 3);
+    let authority = uri[scheme..].find('@').map_or(scheme, |at| scheme + at + 1);
+    ensure!(
+        !uri[scheme..authority].contains(['/', '?']) && !uri[authority..].contains('@'),
+        InvalidConnectionUriSnafu {
+            reason: "a password or another value in it contains an unescaped `@`, `/` or `?`. Write them as `%40`, `%2F` and `%3F`."
+        }
+    );
+    let Some(query) = uri[authority..].find('?').map(|at| authority + at) else {
+        return Ok((uri.to_string(), ssl_mode, ssl_rootcert_path));
+    };
+
+    let decode = |text| {
+        percent_decode_str(text)
+            .decode_utf8()
+            .ok()
+            .context(InvalidConnectionUriSnafu {
+                reason: "a parameter in it is not UTF-8 text.",
+            })
+    };
+    let mut has_hostaddr = false;
+    let mut kept = Vec::new();
+    for param in uri[query + 1..].split('&') {
+        let Some((name, value)) = param.split_once('=') else {
+            kept.push(param);
+            continue;
+        };
+        match decode(name)?.as_ref() {
+            "sslmode" => {
+                ssl_mode = decode(value)?.into_owned();
+                ensure!(
+                    matches!(
+                        ssl_mode.as_str(),
+                        "disable" | "prefer" | "require" | "verify-ca" | "verify-full"
+                    ),
+                    InvalidConnectionUriSnafu {
+                        reason: "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`."
+                    }
+                );
+            }
+            "sslrootcert" => ssl_rootcert_path = Some(decode(value)?.into_owned()),
+            // libpq takes the last of several and splits a list of hosts; `Config` adds each
+            // to the others and splits nothing.
+            "host" | "port" => {
+                return InvalidConnectionUriSnafu {
+                    reason: "it has a `host` or `port` parameter. Write them as `host:port` before the database name.",
+                }.fail();
+            }
+            "hostaddr" if has_hostaddr => {
+                return InvalidConnectionUriSnafu {
+                    reason: "it has more than one `hostaddr`.",
+                }
+                .fail();
+            }
+            name => {
+                has_hostaddr |= name == "hostaddr";
+                kept.push(param);
+            }
+        }
+    }
+
+    let mut stripped = uri[..query].to_string();
+    if !kept.is_empty() {
+        stripped.push('?');
+        stripped.push_str(&kept.join("&"));
+    }
+    Ok((stripped, ssl_mode, ssl_rootcert_path))
+}
+
+/// Names what a pool connects to. Tables of pools with the same name are joined in one
+/// query on one of the pools, so it covers every setting that picks the server or the
+/// tables a name refers to. Text is quoted, so that no value can pass for another setting.
 fn get_join_context(config: &Config) -> JoinPushDown {
     let mut join_push_context_str = String::new();
     for host in config.get_hosts() {
         join_push_context_str.push_str(&format!("host={host:?},"));
     }
-    if !config.get_ports().is_empty() {
-        join_push_context_str.push_str(&format!("port={port},", port = config.get_ports()[0]));
+    for address in config.get_hostaddrs() {
+        join_push_context_str.push_str(&format!("hostaddr={address},"));
+    }
+    for port in config.get_ports() {
+        join_push_context_str.push_str(&format!("port={port},"));
     }
     if let Some(dbname) = config.get_dbname() {
-        join_push_context_str.push_str(&format!("db={dbname},"));
+        join_push_context_str.push_str(&format!("db={dbname:?},"));
     }
     if let Some(user) = config.get_user() {
-        join_push_context_str.push_str(&format!("user={user},"));
+        join_push_context_str.push_str(&format!("user={user:?},"));
+    }
+    if let Some(options) = config.get_options() {
+        // `EXPLAIN` prints the name, and an option may hold a secret of the application.
+        let digest = Sha256::digest(options.as_bytes());
+        join_push_context_str.push_str(&format!("options={digest:x},"));
+    }
+    // A primary and its standbys may hold different rows at the same time.
+    let session = config.get_target_session_attrs();
+    if session != TargetSessionAttrs::Any {
+        join_push_context_str.push_str(&format!("target_session_attrs={session:?},"));
     }
 
     JoinPushDown::AllowedFor(join_push_context_str)
@@ -923,18 +1048,35 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
     }
 }
 
+/// Checks that one of the hosts is reachable, so that the error can name a wrong host or port.
+///
+/// [`Config::connect`] tries the hosts in turn, each on its own port or all on the only one,
+/// so one that is down is no error while another is up. With `hostaddr` it connects to that
+/// address, and the host, which only names the server, need not resolve.
 async fn verify_postgres_config(config: &Config) -> Result<()> {
-    for host in config.get_hosts() {
-        for port in config.get_ports() {
-            if let Host::Tcp(host) = host {
-                verify_ns_lookup_and_tcp_connect(host, *port)
-                    .await
-                    .context(InvalidHostOrPortSnafu { host, port: *port })?;
+    if !config.get_hostaddrs().is_empty() {
+        return Ok(());
+    }
+    let ports = config.get_ports();
+    let mut unreachable = None;
+    for (i, host) in config.get_hosts().iter().enumerate() {
+        let port = if ports.len() == 1 { 0 } else { i };
+        let (Host::Tcp(host), Some(&port)) = (host, ports.get(port)) else {
+            return Ok(());
+        };
+        match verify_ns_lookup_and_tcp_connect(host, port).await {
+            Ok(()) => return Ok(()),
+            Err(source) => {
+                unreachable.get_or_insert(Error::InvalidHostOrPortError {
+                    source,
+                    host: host.clone(),
+                    port,
+                });
             }
         }
     }
 
-    Ok(())
+    unreachable.map_or(Ok(()), Err)
 }
 
 async fn load_root_certs(sslrootcert: &str) -> Result<Vec<Certificate>> {
@@ -1197,6 +1339,8 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         open: std::sync::atomic::AtomicUsize,
         /// How many connections were asked for.
         attempts: std::sync::atomic::AtomicUsize,
+        /// How many connections were refused for want of a slot.
+        refused: std::sync::atomic::AtomicUsize,
         /// The error for a connection there is no slot for.
         refusal: (&'static str, &'static str),
         /// How long the server takes to answer, in milliseconds.
@@ -1220,6 +1364,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 slots: slots.into(),
                 open: 0.into(),
                 attempts: 0.into(),
+                refused: 0.into(),
                 refusal,
                 latency: 0.into(),
                 stalls: 0.into(),
@@ -1259,6 +1404,7 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
                 (open < self.slots.load(SeqCst)).then_some(open + 1)
             });
             if slot.is_err() {
+                self.refused.fetch_add(1, SeqCst);
                 let (code, message) = self.refusal;
                 let fields = format!("SFATAL\0VFATAL\0C{code}\0M{message}\0\0");
                 socket.write_u8(b'E').await?;
@@ -1604,8 +1750,10 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
             manager.connection_timeout = timeout;
             let started = Instant::now();
             let (pool, ()) = tokio::join!(build_pool(builder, manager), async {
+                // An attempt counts before the server looks for a slot, so a slot freed at the
+                // second attempt could go to it, and the third would be refused.
                 server
-                    .until("two attempts", |server| server.attempts() == 2)
+                    .until("two refusals", |server| server.refused.load(SeqCst) == 2)
                     .await;
                 server.slots.store(free_slots, SeqCst);
                 if free_slots == 1 {
@@ -1727,6 +1875,140 @@ WQv8WtDc2vDqM4Bu7eHKNwMLyNzHnH/rW9g7QGLGfpq/4MPtiNzzvRop8hQx3tfA\n\
         assert_eq!(ssl_mode, "disable");
         assert!(cert_path.is_none());
         assert_eq!(password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn parse_connection_string_keeps_equals_signs_in_values() {
+        let (conn_str, _, _, password) = parse_connection_string(
+            "host=localhost user=postgres password=ab=cd== dbname=mydb options=-csearch_path=app",
+        );
+        assert_eq!(password.as_deref(), Some("ab=cd=="));
+        assert_eq!(
+            conn_str.trim(),
+            "host=localhost user=postgres dbname=mydb options=-csearch_path=app"
+        );
+    }
+
+    #[test]
+    fn a_connection_uri_gives_up_only_its_tls_params() {
+        for (uri, stripped, mode, cert) in [
+            // libpq's default is `prefer`; the pool's is `verify-full` in every form.
+            (
+                "postgresql://u:p@h:5433/db",
+                "postgresql://u:p@h:5433/db",
+                "verify-full",
+                None,
+            ),
+            (
+                " postgres://u:p@h/db?sslmode=disable\n",
+                "postgres://u:p@h/db",
+                "disable",
+                None,
+            ),
+            (
+                "postgresql://u:p@h/db?connect_timeout=5&sslmode=verify-ca&sslrootcert=%2Fca%20dir/ca.pem&options=-csearch_path%3Dapp",
+                "postgresql://u:p@h/db?connect_timeout=5&options=-csearch_path%3Dapp",
+                "verify-ca",
+                Some("/ca dir/ca.pem"),
+            ),
+            // Names and values are escaped, and the last of two values counts, as in libpq.
+            (
+                "postgresql://u:p@h/db?sslmode=disable&ssl%6dode=verify%2Dca",
+                "postgresql://u:p@h/db",
+                "verify-ca",
+                None,
+            ),
+            (
+                "postgresql://h:5433/db?user=u&hostaddr=10.0.0.1",
+                "postgresql://h:5433/db?user=u&hostaddr=10.0.0.1",
+                "verify-full",
+                None,
+            ),
+        ] {
+            assert!(is_connection_uri(uri), "{uri}");
+            let (actual, actual_mode, actual_cert) =
+                split_uri_tls_params(uri).expect("the URI is valid");
+            assert_eq!(
+                (actual.as_str(), actual_mode.as_str(), actual_cert.as_deref()),
+                (stripped, mode, cert),
+                "{uri}"
+            );
+            Config::from_str(&actual).expect("Config accepts what is left");
+        }
+        assert!(!is_connection_uri("host=postgresql://h user=u"));
+    }
+
+    /// Pools with the same join context run a join on one of them, so two that may reach
+    /// different tables must not have the same one.
+    #[test]
+    fn a_join_context_covers_every_setting_that_picks_the_tables() {
+        let context = |uri: &str| {
+            let config = Config::from_str(uri).expect("a valid URI");
+            match get_join_context(&config) {
+                JoinPushDown::AllowedFor(context) => context,
+                JoinPushDown::Disallow => panic!("{uri}"),
+            }
+        };
+        assert_eq!(
+            context("postgresql://u:p@h/db"),
+            context("postgresql://u:other@h:5432/db?connect_timeout=5")
+        );
+        let uris = [
+            "postgresql://u:p@a:1,b:2/db",
+            "postgresql://u:p@a:1,b:3/db",
+            "postgresql://u:p@a:1,c:2/db",
+            "postgresql://u:p@a:1/db",
+            "postgresql://u:p@a:1/db?hostaddr=10.0.0.1",
+            "postgresql://u:p@a:1/db?hostaddr=10.0.0.2",
+            "postgresql://u:p@a:1/db?options=-csearch_path%3Dx",
+            "postgresql://u:p@a:1/db?options=-csearch_path%3Dy",
+            "postgresql://u,options=-csearch_path%3Dy:p@a:1/db",
+            "postgresql://u:p@a:1/db?target_session_attrs=read-write",
+            "postgresql://u:p@a:1/db?target_session_attrs=read-only",
+        ];
+        let contexts: std::collections::HashSet<_> = uris.iter().map(|uri| context(uri)).collect();
+        assert_eq!(contexts.len(), uris.len(), "{contexts:?}");
+
+        let secret = context("postgresql://u:hunter2@h/db?options=-capp.token%3Dhunter3");
+        assert!(!secret.contains("hunter"), "{secret}");
+    }
+
+    #[test]
+    fn a_connection_uri_is_refused_without_repeating_it() {
+        const UNESCAPED: &str = "a password or another value in it contains an unescaped `@`, `/` or `?`. Write them as `%40`, `%2F` and `%3F`.";
+        const MODE: &str = "its `sslmode` is unknown. Use `disable`, `prefer`, `require`, `verify-ca` or `verify-full`.";
+        const HOST: &str = "it has a `host` or `port` parameter. Write them as `host:port` before the database name.";
+        for (uri, reason) in [
+            // Used as they are, these would put the end of the password into an error.
+            ("postgresql://u:hun@ter2@h/db", UNESCAPED),
+            ("postgresql://u:hun@ter2@h/db?sslmode=disable", UNESCAPED),
+            ("postgresql://u:hun@te/r2@h/db", UNESCAPED),
+            ("postgresql://u:hun@t?sslrootcert=er2@h/db", UNESCAPED),
+            ("postgresql://u:hun?ter2@h/db", UNESCAPED),
+            ("postgresql://u:hun/ter2@h/db", UNESCAPED),
+            ("postgresql://h/db?user=u&password=hun@ter2", UNESCAPED),
+            ("postgresql://h?password=hun@ter2&user=u", UNESCAPED),
+            ("postgresql://u:p@h/db?sslmode=verify_full", MODE),
+            ("postgresql://u:p@h/db?sslmode=Verify-Full", MODE),
+            ("postgresql://u:p@h/db?sslmode=allow", MODE),
+            ("postgresql://u:p@h/db?sslmode=", MODE),
+            ("postgresql://u:p@h/db?sslmode=disable&ssl%6dode=no", MODE),
+            ("postgresql://u:p@old/db?host=new", HOST),
+            ("postgresql://u:p@old?h%6fst=new", HOST),
+            ("postgresql://old/db?port=5433", HOST),
+            ("postgresql:///db?host=a,b", HOST),
+            (
+                "postgresql://h/db?hostaddr=10.0.0.1&host%61ddr=10.0.0.2",
+                "it has more than one `hostaddr`.",
+            ),
+        ] {
+            let err = split_uri_tls_params(uri).expect_err(uri);
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid connection string: {reason}"),
+                "{uri}"
+            );
+        }
     }
 
     #[test]
