@@ -172,11 +172,12 @@ const ARRAY_REFUSAL: &str = "= ANY or <> ALL over an array";
 /// Whether the unparser can refuse `expr` with [`ARRAY_REFUSAL`]. This only selects the plans
 /// that are worth writing as SQL to find out.
 ///
-/// The list is that of the calls of `array_refusal` in the `DataFusion` fork
-/// (`datafusion/sql/src/unparser`, and the row on `= ANY` in its `SPICE_PATCHES.md`). Refused
-/// in some engine without a comparison beside them are `generate_series`, an empty array, and
-/// `array_has` and `array_length` of a volatile argument. Every other refusal needs an
-/// `= ANY` or `<> ALL` over an array in the plan, and both are calls of `array_eq_any`.
+/// The list is that of the calls of `array_refusal` in `datafusion/sql/src/unparser` of the
+/// `DataFusion` fork, and has to follow them when the pin moves. It was taken from revision
+/// `497a87faf9`; the pinned revision can be older and refuse less. Refused in some engine
+/// without a comparison beside them are `generate_series`, an empty array, and `array_has` and
+/// `array_length` of a volatile argument. Every other refusal needs an `= ANY` or `<> ALL` over
+/// an array in the plan, and both are calls of `array_eq_any`.
 fn can_be_refused(expr: &Expr) -> bool {
     match expr {
         Expr::ScalarFunction(f) => match f.func.name() {
@@ -198,16 +199,69 @@ fn can_be_refused(expr: &Expr) -> bool {
 }
 
 /// Whether `plan` holds an array, or a comparison with one, that the unparser refuses to
-/// write for `dialect`.
+/// write for `dialect`. A [`SQLExecutor`] calls this in its
+/// [`can_execute_plan`](SQLExecutor::can_execute_plan) and does not federate such a plan, so
+/// that `DataFusion` runs it. If it is federated, the query fails when its SQL is written.
 ///
-/// The unparser decides this from the whole plan, so no check of one call can. Without this,
-/// the plan is federated and the refusal fails the query when its SQL is written. Only plans
-/// with something that [`can_be_refused`] pay for the SQL: `DataFusion` runs what is refused
-/// here.
+/// Pass the dialect that the plan is written with, the one of [`SQLExecutor::dialect`]: with
+/// another one the answer is about other SQL. `DefaultDialect` stands for `DataFusion` itself,
+/// so an executor for any other engine without a dialect of its own uses
+/// [`UnknownEngineDialect`](super::UnknownEngineDialect) for both.
+///
+/// The unparser decides this from the whole plan, so no check of one call can. Writing the SQL
+/// is not cheap, so only a plan with a function or literal that the unparser can refuse is
+/// written. Those are taken from the places where the unparser of the `DataFusion` fork
+/// refuses an array. A refusal is known by the start of its message,
+/// `= ANY or <> ALL over an array`, which the fork keeps for this check.
 ///
 /// Other failures to write SQL do not count: the federation also asks about a node that has
 /// no SQL on its own, such as an `Unnest`, and has it inside the plan above.
-pub(crate) fn holds_refused_array(plan: &LogicalPlan, dialect: &dyn Dialect) -> bool {
+///
+/// ```
+/// use datafusion::error::{DataFusionError, Result};
+/// use datafusion::logical_expr::{col, create_udf, Expr, LogicalPlanBuilder, Volatility};
+/// use datafusion::sql::{sqlparser::ast, unparser::{dialect::Dialect, Unparser}};
+/// use datafusion_table_providers::sql::sql_provider_datafusion::{
+///     federation::holds_refused_array, UnknownEngineDialect,
+/// };
+/// # use datafusion::arrow::datatypes::DataType::Int64;
+///
+/// /// Refuses `generate_series`, as the dialect of `PostgreSQL` does.
+/// struct NoSeries;
+///
+/// impl Dialect for NoSeries {
+///     fn identifier_quote_style(&self, _: &str) -> Option<char> {
+///         None
+///     }
+///
+///     fn scalar_function_to_sql_overrides(
+///         &self,
+///         _: &Unparser,
+///         name: &str,
+///         _: &[Expr],
+///     ) -> Result<Option<ast::Expr>> {
+///         match name {
+///             "generate_series" => Err(DataFusionError::NotImplemented(
+///                 "= ANY or <> ALL over an array, or generate_series as an array".to_string(),
+///             )),
+///             _ => Ok(None),
+///         }
+///     }
+/// }
+///
+/// # let run = std::sync::Arc::new(|_: &[_]| unreachable!());
+/// # let series = create_udf("generate_series", vec![Int64], Int64, Volatility::Immutable, run);
+/// let x = LogicalPlanBuilder::values(vec![vec![datafusion::logical_expr::lit(1_i64)]])?;
+/// let plain = x.clone().project(vec![col("column1")])?.build()?;
+/// let with_series = x.project(vec![series.call(vec![col("column1")])])?.build()?;
+///
+/// assert!(holds_refused_array(&with_series, &NoSeries));
+/// assert!(!holds_refused_array(&plain, &NoSeries));
+/// // The answer is that of the dialect.
+/// assert!(!holds_refused_array(&with_series, &UnknownEngineDialect {}));
+/// # Ok::<(), DataFusionError>(())
+/// ```
+pub fn holds_refused_array(plan: &LogicalPlan, dialect: &dyn Dialect) -> bool {
     let mut found = false;
     let walked = plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
