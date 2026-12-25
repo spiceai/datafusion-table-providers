@@ -174,7 +174,7 @@ const ARRAY_REFUSAL: &str = "= ANY or <> ALL over an array";
 ///
 /// The list is that of the calls of `array_refusal` in `datafusion/sql/src/unparser` of the
 /// `DataFusion` fork, and has to follow them when the pin moves. It was taken from revision
-/// `f6bff43e4dfc8467788dd546dd5dc9efb9a7b10f`; the pinned revision can be older and refuse less. Refused in some engine
+/// `a306d72166799ddefc08d7eb0374a71d1b88e60f`; the pinned revision can be older and refuse less. Refused in some engine
 /// without a comparison beside them are `generate_series`, an empty array, and `array_has` and
 /// `array_length` of a volatile argument. Every other refusal needs an `= ANY` or `<> ALL` over
 /// an array in the plan, and both are calls of `array_eq_any`.
