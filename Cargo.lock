@@ -8,8 +8,8 @@ version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d1448c5d1597ce04cf1228e9e096dc4dc0dc0d568080283824125c60b22c325"
 dependencies = [
- "arrow-array 59.3.3",
- "arrow-schema 59.3.3",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
 ]
 
 [[package]]
@@ -20,8 +20,8 @@ checksum = "ac4479fd2bd0d5d707626f57f6f9be357063ba81d29349902c9bd77b42d949e8"
 dependencies = [
  "adbc_core",
  "adbc_ffi",
- "arrow-array 59.3.3",
- "arrow-schema 59.3.3",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
  "libloading 0.8.9",
  "path-slash",
  "regex",
@@ -37,8 +37,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e45d58b6adb27c160c8a67be956c1d260e90aad56e36e2a46f3bcffa914a8ab"
 dependencies = [
  "adbc_core",
- "arrow-array 59.3.3",
- "arrow-schema 59.3.3",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
 ]
 
 [[package]]
@@ -316,7 +316,6 @@ dependencies = [
  "arrow-data 59.3.3",
  "arrow-schema 59.3.3",
  "chrono",
- "chrono-tz",
  "half",
  "hashbrown 0.17.1",
  "libc",
@@ -529,7 +528,7 @@ version = "26.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d44e9ebca5949ab0bea0e162fe9dd0c297a15e091cbf65452e138c6fb221b45"
 dependencies = [
- "arrow 59.3.3",
+ "arrow 60.2.0",
  "atoi 3.1.1",
  "chrono",
  "encoding_rs",
