@@ -18,6 +18,9 @@ pub enum Error {
     InvalidParameterError { parameter_name: String },
 }
 
+/// The server setting that names the codec of compressed responses.
+const RESPONSE_CODEC_SETTING: &str = "network_compression_method";
+
 #[derive(Clone)]
 pub struct ClickHouseConnectionPool {
     pub client: Client,
@@ -37,6 +40,8 @@ impl ClickHouseConnectionPool {
         let mut client = Client::default();
         let mut url = None;
         let mut database = None;
+        let mut reads_lz4 = matches!(Compression::default(), Compression::Lz4);
+        let mut response_codec_given = false;
 
         for (key, value) in &params {
             let value = value.expose_secret();
@@ -60,8 +65,14 @@ impl ClickHouseConnectionPool {
                 }
                 "compression" => {
                     client = match value.to_lowercase().as_str() {
-                        "lz4" => client.with_compression(Compression::Lz4),
-                        "none" => client.with_compression(Compression::None),
+                        "lz4" => {
+                            reads_lz4 = true;
+                            client.with_compression(Compression::Lz4)
+                        }
+                        "none" => {
+                            reads_lz4 = false;
+                            client.with_compression(Compression::None)
+                        }
                         other => {
                             return Err(Error::InvalidParameterError {
                                 parameter_name: format!("compression = {}", other),
@@ -71,6 +82,7 @@ impl ClickHouseConnectionPool {
                 }
                 key if key.starts_with("option_") => {
                     let opt = &key["option_".len()..];
+                    response_codec_given |= opt == RESPONSE_CODEC_SETTING;
                     client = client.with_option(opt, value);
                 }
                 key if key.starts_with("header_") => {
@@ -85,6 +97,13 @@ impl ClickHouseConnectionPool {
                     // Unknown keys are ignored silently or optionally warn
                 }
             }
+        }
+
+        // The client reads only LZ4 blocks, and a server can compress responses with another
+        // codec unless asked. `LZ4` is spelled as servers that use it spell their own value,
+        // so a read-only user, who may not change a setting, is still accepted there.
+        if reads_lz4 && !response_codec_given {
+            client = client.with_option(RESPONSE_CODEC_SETTING, "LZ4");
         }
 
         client

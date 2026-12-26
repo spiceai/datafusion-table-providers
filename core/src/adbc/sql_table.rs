@@ -69,7 +69,8 @@ impl<T, P> AdbcDBTable<T, P> {
     /// `PostgreSQL`'s SQL, such as an `ARRAY[…]` of a zone's offsets, so a table given that
     /// rule and no `dialect` writes in the `PostgreSQL` dialect, as the `PostgreSQL` table
     /// does. Any other table without a `dialect`, such as one on a server that only speaks
-    /// `PostgreSQL`'s protocol, writes in `DataFusion`'s default dialect.
+    /// `PostgreSQL`'s protocol, writes in the dialect of an unknown engine
+    /// ([`UnknownEngineDialect`](crate::sql::sql_provider_datafusion::UnknownEngineDialect)).
     pub fn new_with_schema(
         pool: &Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         schema: impl Into<SchemaRef>,
@@ -106,7 +107,7 @@ impl<T, P> AdbcDBTable<T, P> {
 
     fn create_physical_plan(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         schema: &SchemaRef,
         sql: String,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -144,7 +145,7 @@ impl<T, P> TableProvider for AdbcDBTable<T, P> {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -169,7 +170,7 @@ struct AdbcSqlExec<T, P> {
 
 impl<T, P> AdbcSqlExec<T, P> {
     fn new(
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         schema: &SchemaRef,
         pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
         sql: String,
@@ -271,8 +272,8 @@ impl<T: 'static, P: 'static> ExecutionPlan for AdbcSqlExec<T, P> {
         }
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::CopyToChildren
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -418,7 +419,7 @@ mod tests {
             (
                 &postgres,
                 &zoned,
-                "\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+                "\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (&postgres, &with_offset, "\"nts\" < '2026-12-04 15:00:00'"),
             (
@@ -442,7 +443,7 @@ mod tests {
         for (zoned_timestamps, expected) in [
             (
                 Some(ZonedTimestamps::postgres()),
-                "\"users\".\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP)",
+                "\"users\".\"ts\" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
             ),
             (
                 None,
@@ -474,6 +475,26 @@ mod tests {
                 .to_string();
             assert!(sql.contains(expected), "{sql}");
         }
+    }
+
+    /// The driver of a table without a dialect can be for any engine.
+    #[cfg(feature = "adbc-federation")]
+    #[test]
+    fn array_comparison_without_a_dialect_is_not_federated() {
+        use crate::sql::sql_provider_datafusion::federation::test_plans;
+
+        let pool = Arc::new(MockDBPool {})
+            as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+        let table = AdbcDBTable::new_with_schema(
+            &pool,
+            test_plans::schema(),
+            TableReference::bare("t"),
+            None,
+            None,
+            None,
+            vec![],
+        );
+        test_plans::assert_is_not_taken_for_datafusion(&table, "adbc");
     }
 
     /// A table given the rule of `PostgreSQL`'s zoned timestamps and no dialect, as Spice

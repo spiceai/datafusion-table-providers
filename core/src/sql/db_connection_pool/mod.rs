@@ -78,7 +78,8 @@ pub trait DbConnectionPool<T, P: 'static> {
     fn join_push_down(&self) -> JoinPushDown;
 
     /// The dialect for SQL sent through this pool's connections. A `SqlTable` built on the pool
-    /// uses it unless it is given another; `None` means `DefaultDialect`.
+    /// uses it unless it is given another; `None` means `UnknownEngineDialect`. A pool whose
+    /// server is `DataFusion` returns `DefaultDialect`.
     fn dialect(&self) -> Option<Arc<dyn Dialect + Send + Sync>> {
         None
     }

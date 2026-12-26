@@ -712,7 +712,6 @@ impl SyncDbConnection<r2d2::PooledConnection<DuckdbConnectionManager>, DuckDBPar
         let params = params.iter().map(dyn_clone::clone).collect::<Vec<_>>();
 
         let sql = sql.to_string();
-        let query_schema = Arc::clone(&schema);
 
         let attachments_for_stream = self.attachments.clone();
         let create_stream = || -> Result<SendableRecordBatchStream> {
@@ -721,19 +720,13 @@ impl SyncDbConnection<r2d2::PooledConnection<DuckdbConnectionManager>, DuckDBPar
                     .iter()
                     .map(|f| f.as_input_parameter())
                     .collect::<Vec<_>>();
-                // Prepare and stream_arrow recover as one unit: `stream_arrow`
-                // fails before the first batch, so re-running emits no
-                // duplicates. A send failure rides in the success value so it is
-                // reported as-is rather than retried.
+                // Retry only setup. A fetch or send failure may follow batches already sent.
                 let run = |conn: &Connection| {
                     let mut stmt = conn.prepare(&sql)?;
-                    // Cloned per attempt: recovery may call this twice.
-                    for batch in stmt.stream_arrow(params, Arc::clone(&query_schema))? {
-                        if let Err(e) = blocking_channel_send(&batch_tx, batch) {
-                            return Ok(Err(e));
-                        }
-                    }
-                    Ok(Ok(()))
+                    let mut stream = stmt.stream_arrow(params)?;
+                    Ok(stream.try_for_each(|batch| {
+                        blocking_channel_send(&batch_tx, batch.context(DuckDBQuerySnafu)?)
+                    }))
                 };
                 with_optional_recovery(attachments_for_stream.as_deref(), &conn, run)
                     .context(DuckDBQuerySnafu)??;
