@@ -41,7 +41,7 @@ arrow-json = "60.2"
 arrow-odbc = { version = "26.0" }
 datafusion = { version = "56.0", default-features = false }
 datafusion-expr = { version = "56.0" }
-datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "735f5e93b87c0a2fc605cd63a1577325b208dfdc" } # branch: sgrebnov/spiceai-56
+datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "2f2718eee669587e198c191ff2487d464b5c9392" } # branch: sgrebnov/spiceai-56-update (TEMPORARY: spiceai/datafusion-federation#100 has to merge first)
 datafusion-ffi = { version = "56.0" }
 datafusion-proto = { version = "56.0" }
 datafusion-physical-expr = { version = "56.0" }

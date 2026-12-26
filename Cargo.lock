@@ -1788,7 +1788,7 @@ dependencies = [
 [[package]]
 name = "datafusion-federation"
 version = "0.4.2"
-source = "git+https://github.com/spiceai/datafusion-federation.git?rev=735f5e93b87c0a2fc605cd63a1577325b208dfdc#735f5e93b87c0a2fc605cd63a1577325b208dfdc"
+source = "git+https://github.com/spiceai/datafusion-federation.git?rev=2f2718eee669587e198c191ff2487d464b5c9392#2f2718eee669587e198c191ff2487d464b5c9392"
 dependencies = [
  "arrow-json",
  "async-stream",
