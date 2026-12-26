@@ -2,14 +2,10 @@ use crate::sql::arrow_sql_gen::statement::IndexBuilder;
 use crate::sql::db_connection_pool::dbconnection::duckdbconn::DuckDbConnection;
 use crate::sql::db_connection_pool::duckdbpool::DuckDbConnectionPool;
 use crate::util::on_conflict::OnConflict;
-use arrow::{
-    array::{RecordBatch, RecordBatchIterator, RecordBatchReader},
-    datatypes::SchemaRef,
-    ffi_stream::FFI_ArrowArrayStream,
-};
+use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use datafusion::common::Constraints;
 use datafusion::common::TableReference;
-use duckdb::Transaction;
+use duckdb::{vtab::arrow::ArrowBatchRegistration, Transaction};
 use itertools::Itertools;
 use snafu::prelude::*;
 use std::collections::HashSet;
@@ -532,27 +528,15 @@ impl TableManager {
             .transaction()
             .context(super::UnableToBeginTransactionSnafu)?;
         let table_name = self.table_name();
-        let record_batch_reader =
-            create_empty_record_batch_reader(Arc::clone(&self.table_definition.schema));
-        let stream = FFI_ArrowArrayStream::new(Box::new(record_batch_reader));
-
-        let current_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .context(super::UnableToGetSystemTimeSnafu)?
-            .as_millis();
-
-        let view_name = format!("__scan_{}_{current_ts}", table_name);
-        tx.register_arrow_scan_view(&view_name, &stream)
-            .context(super::UnableToRegisterArrowScanViewForTableCreationSnafu)?;
-
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&self.table_definition.schema));
+        let registration = ArrowBatchRegistration::new(empty_batch);
         let sql = format!(
-            "CREATE TABLE IF NOT EXISTS {} AS SELECT * FROM {}",
-            table_name.quoted(),
-            expr::quoted_identifier(&view_name)
+            "CREATE TABLE IF NOT EXISTS {} AS SELECT * FROM arrow(?)",
+            table_name.quoted()
         );
         tracing::debug!("{sql}");
 
-        tx.execute(&sql, [])
+        tx.execute(&sql, [&registration])
             .context(super::UnableToCreateDuckDBTableSnafu)?;
 
         // `duckdb_tables()` matches on the table's *name*, so the name is a string literal here
@@ -863,12 +847,6 @@ impl TableManager {
 
         Ok(count)
     }
-}
-
-fn create_empty_record_batch_reader(schema: SchemaRef) -> impl RecordBatchReader {
-    let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
-    let batches = vec![empty_batch];
-    RecordBatchIterator::new(batches.into_iter().map(Ok), schema)
 }
 
 #[derive(Debug, Clone)]
