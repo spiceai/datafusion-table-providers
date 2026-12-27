@@ -464,7 +464,6 @@ impl SQLiteIntervalVisitor {
             data_type: ast::DataType::Text,
             format: None,
             kind: ast::CastKind::Cast,
-            array: false,
         }
     }
 
@@ -520,7 +519,9 @@ impl SQLiteIntervalVisitor {
 mod test {
     use super::*;
     use arrow::datatypes::{Field, Schema, TimeUnit};
-    use datafusion::logical_expr::{cast, col, lit, LogicalPlanBuilder, LogicalTableSource};
+    use datafusion::logical_expr::{
+        cast, col, lit, LogicalPlanBuilder, LogicalTableSource, TableScanBuilder,
+    };
     use datafusion::sql::sqlparser::ast::VisitMut;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 
@@ -764,11 +765,14 @@ mod test {
             Field::new("d", DataType::Date32, true),
         ]));
         let one_day = || lit(ScalarValue::new_interval_mdn(0, 1, 0));
-        let plan = LogicalPlanBuilder::scan_with_filters(
-            "t",
-            Arc::new(LogicalTableSource::new(schema)),
-            Some(vec![0]),
-            vec![(col("d") + one_day()).eq(lit(ScalarValue::Date32(Some(20000))))],
+        let plan = LogicalPlanBuilder::table_scan(
+            TableScanBuilder::new("t", Arc::new(LogicalTableSource::new(schema)))
+                .with_projection(Some(vec![0]))
+                .with_filters(vec![
+                    (col("d") + one_day()).eq(lit(ScalarValue::Date32(Some(20000))))
+                ])
+                .build()
+                .expect("table scan"),
         )
         .expect("scan")
         .build()

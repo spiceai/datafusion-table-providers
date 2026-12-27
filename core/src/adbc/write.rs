@@ -150,7 +150,7 @@ where
     async fn scan(
         &self,
         state: &dyn Session,
-        project: Option<&Vec<usize>>,
+        project: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

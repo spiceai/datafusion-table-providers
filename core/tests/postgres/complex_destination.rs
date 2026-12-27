@@ -51,9 +51,9 @@ async fn duplicate_complex_result_names_keep_positional_fields() {
         for wire_type in ["json", "jsonb", "text"] {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("value", data_type.clone(), false)
-                    .with_metadata([("side".to_string(), "left".to_string())].into()),
+                    .with_metadata([("side".to_string(), "left".to_string())]),
                 Field::new("value", data_type.clone(), true)
-                    .with_metadata([("side".to_string(), "right".to_string())].into()),
+                    .with_metadata([("side".to_string(), "right".to_string())]),
             ]));
             let sql = format!(
                 "SELECT payload::{wire_type} AS value, \

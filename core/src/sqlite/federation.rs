@@ -204,8 +204,8 @@ fn contains_unnest(plan: &LogicalPlan) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{Int64Array, RecordBatch};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::TableReference;
     use datafusion::execution::context::SessionContext;
 
@@ -315,6 +315,99 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("count is an Int64")
             .value(0))
+    }
+
+    /// SQLite has no `ASOF JOIN`, so the join runs in DataFusion: each row of `a` takes the
+    /// latest row of `b` before it, and the first row has none.
+    #[tokio::test]
+    async fn an_asof_join_runs_in_datafusion() {
+        let ctx = four_rows("ticks").await;
+        for (sql, expected) in [
+            (
+                "SELECT count(b.id) FROM ticks a \
+                 ASOF JOIN ticks b MATCH_CONDITION (a.id > b.id)",
+                3,
+            ),
+            (
+                "SELECT sum(b.id) FROM ticks a \
+                 ASOF JOIN ticks b MATCH_CONDITION (a.id > b.id)",
+                1 + 2 + 3,
+            ),
+        ] {
+            assert_eq!(count(&ctx, sql).await.expect(sql), expected, "{sql}");
+        }
+    }
+
+    /// A CTE marked `MATERIALIZED` is computed once, which the SQL sent to SQLite does not say.
+    #[tokio::test]
+    async fn a_materialized_cte_runs_in_datafusion() {
+        let ctx = four_rows("ctes").await;
+        ctx.sql("SET datafusion.sql_parser.dialect = 'postgres'")
+            .await
+            .expect("dialect");
+        for (sql, expected) in [
+            (
+                "WITH x AS MATERIALIZED (SELECT id FROM ctes WHERE id > 1) \
+                 SELECT count(*) FROM x a JOIN x b ON a.id = b.id",
+                3,
+            ),
+            (
+                "WITH x AS MATERIALIZED (SELECT id, random() AS r FROM ctes) \
+                 SELECT count(*) FROM x a JOIN x b ON a.r = b.r",
+                4,
+            ),
+        ] {
+            assert_eq!(count(&ctx, sql).await.expect(sql), expected, "{sql}");
+        }
+    }
+
+    /// SQLite has no function for an `AT TIME ZONE`. 00:00 and 09:00 on 2026-12-06 in Seoul,
+    /// nine hours ahead of UTC, are 15:00 of the day before and 00:00 in UTC.
+    #[tokio::test]
+    async fn at_time_zone_runs_in_datafusion() {
+        let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("nts", timestamp, false),
+        ]));
+        let midnight: i64 = 1_796_515_200_000_000;
+        let nine_hours: i64 = 9 * 3_600_000_000;
+        let times = TimestampMicrosecondArray::from(vec![midnight, midnight + nine_hours]);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(times)],
+        )
+        .expect("batch");
+        let ctx = federated_session("walls", batch).await;
+        // `TIMESTAMPTZ '…'` has no zone of its own in a session without one.
+        let utc =
+            |time: &str| format!("arrow_cast('{time}', 'Timestamp(Microsecond, Some(\"UTC\"))')");
+        for (sql, expected) in [
+            (
+                format!(
+                    "SELECT sum(id) FROM walls WHERE nts AT TIME ZONE 'Asia/Seoul' < {}",
+                    utc("2026-12-05T20:00:00Z")
+                ),
+                1,
+            ),
+            (
+                format!(
+                    "SELECT sum(id) FROM (SELECT id, nts AT TIME ZONE 'Asia/Seoul' AS x FROM walls) \
+                     WHERE x = {}",
+                    utc("2026-12-06T00:00:00Z")
+                ),
+                2,
+            ),
+            (
+                format!(
+                    "SELECT sum(id) FROM walls WHERE nts AT TIME ZONE 'UTC' = {}",
+                    utc("2026-12-06T00:00:00Z")
+                ),
+                1,
+            ),
+        ] {
+            assert_eq!(count(&ctx, &sql).await.expect(&sql), expected, "{sql}");
+        }
     }
 
     /// SQLite has no `UNNEST`, so a join against one must not be sent to it: unparsed, an

@@ -14,7 +14,7 @@ use datafusion::{
         TableProvider, TableType,
     },
     execution::{SendableRecordBatchStream, TaskContext},
-    logical_expr::{dml::InsertOp, Expr},
+    logical_expr::{dml::InsertOp, Expr, TableProviderFilterPushDown},
     physical_plan::{metrics::MetricsSet, DisplayAs, DisplayFormatType, ExecutionPlan},
     scalar::ScalarValue,
     sql::unparser::{dialect::PostgreSqlDialect, Unparser},
@@ -159,10 +159,20 @@ impl TableProvider for PostgresTableWriter {
         Some(self.postgres.constraints())
     }
 
+    /// An `UPDATE` or a `DELETE` takes its filters from the optimized plan. One left above the
+    /// scan can name a column of the plan's own there, such as `__common_expr_1` for a repeated
+    /// expression, which the table does not have. One in the scan names the table's columns.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
+        self.read_provider.supports_filters_pushdown(filters)
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -483,6 +493,22 @@ mod tests {
         where_clause(zoned_timestamps, &schema(), filters)
             .map(|clause| clause.expect("a clause"))
             .map_err(|e| e.to_string())
+    }
+
+    /// The server reads `+09:00` as nine hours behind UTC, so the text of a local time that is
+    /// read back as a date must not reach it as it was written.
+    #[test]
+    fn the_text_of_a_local_time_is_refused() {
+        let local = Expr::ScalarFunction(ScalarFunction {
+            func: datafusion::functions::datetime::timezone(),
+            args: vec![lit("+09:00"), col("ts")],
+        });
+        for local in [local, ts_in("+09:00")] {
+            let text = Expr::Cast(Cast::new(Box::new(local), DataType::Utf8));
+            let date = Expr::Cast(Cast::new(Box::new(text), DataType::Date32));
+            let filter = date.eq(Expr::Literal(ScalarValue::Date32(Some(20_454)), None));
+            written(&ZonedTimestamps::postgres(), &[filter]).expect_err("must be refused");
+        }
     }
 
     /// The offsets of the zone go with the statement, as they do with a scan, and a filter

@@ -152,7 +152,6 @@ fn may_hold_an_offset(plan: &LogicalPlan) -> Result<bool> {
 /// change or to refuse, or text with an offset. Without one, [`Offsets`] changes nothing and
 /// leaves nothing.
 fn may_hold_an_offset_in(expr: &Expr) -> Result<bool> {
-    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
     expr.exists(|expr| {
         Ok(match expr {
             Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
@@ -160,9 +159,20 @@ fn may_hold_an_offset_in(expr: &Expr) -> Result<bool> {
                     || (ignores_offsets(field.data_type())
                         && (!is_constant(expr) || !is_read(expr, field.data_type())))
             }
-            expr => text_in_utc(expr, &timestamp).is_some(),
+            expr => has_an_offset(expr),
         })
     })
+}
+
+/// Whether `expr` is text with an offset that `DataFusion` reads as a timestamp or as a date.
+/// A date is read past leading spaces and a timestamp is not, so both are tried.
+fn has_an_offset(expr: &Expr) -> bool {
+    [
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Date32,
+    ]
+    .iter()
+    .any(|data_type| text_in_utc(expr, data_type).is_some())
 }
 
 /// Applies the offsets in one expression over the columns of `schema`. `keeps_names` is for
@@ -348,7 +358,6 @@ impl Offsets<'_> {
     /// Whether an operand of `expr`, which is none of the kinds above, is a constant with an
     /// offset next to a type the offset is ignored for.
     fn may_ignore_an_offset(&self, expr: &Expr) -> bool {
-        let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let ignores = |expr: &Expr| {
             expr.get_type(self.schema)
                 .map_or(true, |data_type| ignores_offsets(&data_type))
@@ -366,7 +375,7 @@ impl Offsets<'_> {
         let (mut is_constant, mut is_ignored) = (false, in_subquery);
         // The closure never fails.
         let _ = expr.apply_children(|child| {
-            is_constant |= text_in_utc(child, &timestamp).is_some();
+            is_constant |= has_an_offset(child);
             is_ignored |= ignores(child);
             Ok(TreeNodeRecursion::Continue)
         });
@@ -386,9 +395,7 @@ impl Offsets<'_> {
         // `DataFusion` compares all of them as timestamps, and `PostgreSQL` each pair on its own.
         let has = |is: fn(&DataType) -> bool| types.iter().any(is);
         if has(|of| *of == DataType::Date32) && has(|of| matches!(of, DataType::Timestamp(..))) {
-            self.incomplete |= operands
-                .iter()
-                .any(|operand| text_in_utc(operand, data_type).is_some());
+            self.incomplete |= operands.iter().any(|operand| has_an_offset(operand));
             return false;
         }
         let mut changed = false;
@@ -424,12 +431,13 @@ fn text_in_utc(expr: &Expr, data_type: &DataType) -> Option<Option<ScalarValue>>
         return None;
     };
     let text = value.try_as_str()??;
-    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+    let written = text.trim_ascii_start();
+    if !written.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let is_plain = |c: char| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'T' | 't');
     // After the year and the month, where a `-` is no offset.
-    if text.chars().skip(8).all(is_plain) {
+    if written.chars().skip(8).all(is_plain) {
         return None;
     }
     let (time, format) = if *data_type == DataType::Date32 {
@@ -624,13 +632,18 @@ mod tests {
         ] {
             assert_eq!(text_in_utc(&text(same), &timestamp), None, "{same}");
         }
-        // What `DataFusion` reads starts with a digit, so nothing that it reads with an offset
-        // is left as written for another start.
-        for unread in [
-            " 2026-12-05T00:00:00+09:00",
-            "+2026-12-05T00:00:00+09:00",
-            "Dec 5 2026 00:00:00 +09:00",
-        ] {
+        // `DataFusion` reads a date past leading spaces, but not a timestamp.
+        let spaced = " 2026-12-05T00:00:00+09:00";
+        assert_eq!(read(spaced, &timestamp), None);
+        assert_eq!(text_in_utc(&text(spaced), &timestamp), None);
+        assert_eq!(
+            text_in_utc(&text(spaced), &DataType::Date32),
+            Some(Some(ScalarValue::Utf8(Some("2026-12-04".to_string()))))
+        );
+        assert!(has_an_offset(&text(spaced)));
+        // Past those, what `DataFusion` reads starts with a digit, so nothing that it reads with
+        // an offset is left as written for another start.
+        for unread in ["+2026-12-05T00:00:00+09:00", "Dec 5 2026 00:00:00 +09:00"] {
             assert_eq!(read(unread, &timestamp), None, "{unread}");
             assert_eq!(read(unread, &DataType::Date32), None, "{unread}");
         }

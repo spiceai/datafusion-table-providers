@@ -7,11 +7,12 @@ use datafusion::{
     logical_expr::{BinaryExpr, Cast, Expr, Operator},
     scalar::ScalarValue,
     sql::unparser::dialect::{
-        DefaultDialect, Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect, SqliteDialect,
+        Dialect, DuckDBDialect, MySqlDialect, PostgreSqlDialect, SqliteDialect,
     },
 };
 
-use crate::util::zoned_timestamps::is_utc;
+use super::UnknownEngineDialect;
+use crate::util::zoned_timestamps::{at_zone, is_at_time_zone, is_utc};
 
 pub const SECONDS_IN_DAY: i32 = 86_400;
 
@@ -59,7 +60,7 @@ impl Engine {
             Engine::Postgres => Arc::new(PostgreSqlDialect {}),
             Engine::MySQL => Arc::new(MySqlDialect {}),
             Engine::DuckDB => Arc::new(DuckDBDialect::new()),
-            Engine::Spark | Engine::ODBC => Arc::new(DefaultDialect {}),
+            Engine::Spark | Engine::ODBC => Arc::new(UnknownEngineDialect {}),
         }
     }
 }
@@ -488,6 +489,16 @@ fn render_expr(expr: &Expr, engine: Option<Engine>, schema: Option<&Schema>) -> 
             Ok(format!("{expr} {op} ({list})", list = list.join(", ")))
         }
         Expr::ScalarFunction(scalar_function) => {
+            // `PostgreSQL` has this function too, but its own copy of the time zone database.
+            if matches!(engine, Some(Engine::Postgres)) && is_at_time_zone(scalar_function) {
+                if let Some(zone) = at_zone(scalar_function).filter(|zone| !is_utc(zone)) {
+                    return TimeZoneInWriteSnafu {
+                        expr: format!("{expr}"),
+                        zone,
+                    }
+                    .fail();
+                }
+            }
             let args = scalar_function
                 .args
                 .iter()
@@ -899,6 +910,7 @@ pub(super) fn expr_contains_subquery_or_outer_ref(expr: &Expr) -> datafusion::er
         Expr::ScalarSubquery(_)
         | Expr::InSubquery(_)
         | Expr::Exists(_)
+        | Expr::SetComparison(_)
         | Expr::OuterReferenceColumn(_, _) => {
             found = true;
             Ok(TreeNodeRecursion::Stop)
@@ -1734,7 +1746,7 @@ mod tests {
             async fn scan(
                 &self,
                 _state: &dyn Session,
-                _projection: Option<&Vec<usize>>,
+                _projection: Option<&[usize]>,
                 _filters: &[Expr],
                 _limit: Option<usize>,
             ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1787,8 +1799,39 @@ mod tests {
         ))
     }
 
-    /// `ts AT TIME ZONE 'Asia/Seoul'` is a cast to a timestamp in that zone, and the SQL for
-    /// `PostgreSQL` has nowhere to carry it: `date_part('hour', CAST("ts" AS TIMESTAMPTZ))` is
+    /// `ts AT TIME ZONE 'Asia/Seoul'`, as `DataFusion` plans it.
+    fn at_time_zone(expr: Expr, zone: &str) -> Expr {
+        Expr::ScalarFunction(ScalarFunction {
+            func: datafusion::functions::datetime::timezone(),
+            args: vec![datafusion::prelude::lit(zone), expr],
+        })
+    }
+
+    /// The server has another copy of the time zone database than `DataFusion`, so the zone of
+    /// an `AT TIME ZONE` is refused like that of a cast. `UTC` is the same in both.
+    #[test]
+    fn a_named_zone_of_at_time_zone_is_refused_for_postgres() {
+        for expr in [
+            at_time_zone(col("ts"), "Asia/Seoul"),
+            at_time_zone(col("nts"), "Asia/Seoul"),
+            at_time_zone(col("ts"), "Asia/Seoul").lt(ts_lit()),
+        ] {
+            let err = to_sql_with_engine(&expr, Some(Engine::Postgres))
+                .expect_err("a named zone must be refused");
+            assert!(
+                matches!(&err, Error::TimeZoneInWrite { zone, .. } if zone == "Asia/Seoul"),
+                "{expr}: {err}"
+            );
+        }
+        assert_eq!(
+            to_sql_with_engine(&at_time_zone(col("ts"), "UTC"), Some(Engine::Postgres))
+                .expect("UTC is the same in both"),
+            "timezone('UTC', \"ts\")"
+        );
+    }
+
+    /// A cast to a timestamp in a named zone keeps the instant, and the SQL for
+    /// `PostgreSQL` has nowhere to carry the zone: `date_part('hour', CAST("ts" AS TIMESTAMPTZ))` is
     /// the hour in the zone of the session, another hour than the one asked for.
     #[test]
     fn a_cast_to_a_named_zone_is_refused_for_postgres() {

@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::sql::db_connection_pool::clickhousepool::ClickHouseConnectionPool;
 use crate::sql::db_connection_pool::dbconnection::AsyncDbConnection;
+use crate::sql::sql_provider_datafusion::UnknownEngineDialect;
 
 #[cfg(feature = "clickhouse-federation")]
 mod federation;
@@ -157,7 +158,7 @@ impl ClickHouseTable {
             pool,
             schema,
             constraints,
-            dialect: Arc::new(unparser::dialect::DefaultDialect {}),
+            dialect: Arc::new(UnknownEngineDialect {}),
         }
     }
 }

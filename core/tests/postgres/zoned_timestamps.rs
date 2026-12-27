@@ -13,9 +13,17 @@ use arrow::{
     util::display::{ArrayFormatter, FormatOptions},
 };
 use bollard::models::HealthConfig;
-use chrono::TimeZone;
 use datafusion::{
-    catalog::TableProvider, datasource::MemTable, execution::context::SessionContext,
+    catalog::TableProvider,
+    datasource::MemTable,
+    execution::{
+        context::SessionContext,
+        session_state::{SessionState, SessionStateBuilder},
+    },
+    logical_expr::{
+        planner::{ExprPlanner, PlannerResult},
+        Expr,
+    },
     physical_plan::displayable,
 };
 use datafusion_table_providers::{
@@ -101,22 +109,68 @@ enum Outcome {
     Invalid,
 }
 
+/// What a query's `x AT TIME ZONE 'zone'` is planned as.
+#[derive(Clone, Copy, Debug)]
+enum AtTimeZone {
+    /// `DataFusion`'s own `timezone(zone, x)`: the local time of an instant, zone-less.
+    LocalTime,
+    /// A cast to a timestamp in the zone, which keeps the instant. SQL gives the same plan with
+    /// `arrow_cast`, and a table with a column declared in a zone.
+    Cast,
+}
+
+/// Plans `AT TIME ZONE` as [`AtTimeZone::Cast`].
+#[derive(Debug)]
+struct AtTimeZoneAsCast;
+
+impl ExprPlanner for AtTimeZoneAsCast {
+    fn plan_at_time_zone(
+        &self,
+        args: Vec<Expr>,
+    ) -> datafusion::error::Result<PlannerResult<Vec<Expr>>> {
+        let [Expr::Literal(zone, _), value] = args.as_slice() else {
+            return Ok(PlannerResult::Original(args));
+        };
+        let zone = zone.try_as_str().flatten().expect("a zone");
+        let in_zone = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(zone)));
+        Ok(PlannerResult::Planned(datafusion::prelude::cast(
+            value.clone(),
+            in_zone,
+        )))
+    }
+}
+
+impl AtTimeZone {
+    fn session(self, state: SessionState) -> SessionContext {
+        let state = match self {
+            Self::LocalTime => state,
+            Self::Cast => {
+                let mut planners: Vec<Arc<dyn ExprPlanner>> = vec![Arc::new(AtTimeZoneAsCast)];
+                planners.extend(state.expr_planners().iter().cloned());
+                SessionStateBuilder::new_from_existing(state)
+                    .with_expr_planners(planners)
+                    .build()
+            }
+        };
+        SessionContext::new_with_state(state)
+    }
+}
+
 impl Tables {
-    async fn new(pool: PostgresConnectionPool, table: &str) -> Self {
+    async fn new(pool: PostgresConnectionPool, table: &str, at_time_zone: AtTimeZone) -> Self {
         let provider = PostgresTableFactory::new(Arc::new(pool))
             .table_provider(table.into())
             .await
             .expect("table provider");
-        Self::of(provider).await
+        Self::of(provider, at_time_zone).await
     }
 
-    async fn of(provider: Arc<dyn TableProvider>) -> Self {
-        let federated =
-            SessionContext::new_with_state(datafusion_federation::default_session_state());
+    async fn of(provider: Arc<dyn TableProvider>, at_time_zone: AtTimeZone) -> Self {
+        let federated = at_time_zone.session(datafusion_federation::default_session_state());
         federated
             .register_table("t", Arc::clone(&provider))
             .expect("register");
-        let scanned = SessionContext::new();
+        let scanned = at_time_zone.session(SessionContext::new().state());
         scanned.register_table("t", provider).expect("register");
         let batches = federated
             .sql("SELECT * FROM t")
@@ -126,7 +180,7 @@ impl Tables {
             .await
             .expect("rows");
         let copy = MemTable::try_new(batches[0].schema(), vec![batches]).expect("memtable");
-        let local = SessionContext::new();
+        let local = at_time_zone.session(SessionContext::new().state());
         local.register_table("t", Arc::new(copy)).expect("register");
         Self {
             federated,
@@ -340,18 +394,6 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
     let d = format!("date_trunc('{unit}', {z})");
     let year = rng.random_range(1900..2099);
     let month = rng.random_range(1..=12);
-    // `DataFusion` turns a test on the year into a range, and drops every row if the midnight
-    // that starts it does not exist in the zone, as in Kolkata in 1906. It is then wrong.
-    let offsets: arrow::array::timezone::Tz = zone.parse().expect("zone");
-    let begins = |year: i32| {
-        offsets
-            .with_ymd_and_hms(year, 1, 1, 0, 0, 0)
-            .single()
-            .is_some()
-    };
-    let whole_year = (year..)
-        .find(|year| begins(*year) && begins(year + 1))
-        .expect("a year");
     let local = format!("{year}-{month:02}-01");
     let instant = format!("{local}T04:00:00Z");
     let offsets = ["+09:00", "-05:30", "+14:00", "-11:00"];
@@ -404,7 +446,7 @@ fn shapes(zone: &str, unit: &str, rng: &mut StdRng) -> Vec<String> {
         format!("SELECT id, extract(hour FROM {z}), extract(dow FROM {z}), extract(week FROM {z}), extract(isoyear FROM {z}), extract(isodow FROM {z}) FROM t"),
         format!("SELECT extract(year FROM {z}) AS y, extract(quarter FROM {z}) AS q, extract(doy FROM {z}) AS doy, count(*) FROM t GROUP BY 1, 2, 3"),
         format!("SELECT id FROM t WHERE extract(hour FROM {z}) BETWEEN 9 AND 16"),
-        format!("SELECT id FROM t WHERE extract(year FROM {z}) = {whole_year}"),
+        format!("SELECT id FROM t WHERE extract(year FROM {z}) = {year}"),
         format!("SELECT CAST({z} AS DATE) AS d, count(*) FROM t GROUP BY 1"),
         format!("SELECT id FROM t WHERE CAST({z} AS DATE) = DATE '{local}'"),
         // nested
@@ -548,9 +590,10 @@ async fn zoned_timestamps_match_datafusion() {
         .get(0);
     assert_eq!(own, "2150-07-01 08:00:00");
 
-    let mut outcomes: BTreeMap<Outcome, usize> = BTreeMap::new();
-    let mut by_shape: BTreeMap<usize, BTreeMap<Outcome, usize>> = BTreeMap::new();
-    let mut filters = 0;
+    // By `AtTimeZone`.
+    let mut outcomes: [BTreeMap<Outcome, usize>; 2] = Default::default();
+    let mut by_shape: BTreeMap<(usize, usize), BTreeMap<Outcome, usize>> = BTreeMap::new();
+    let mut filters = [0, 0];
     let mut failures = vec![];
     let mut examples = BTreeMap::new();
     for (run, seed) in seeds.iter().enumerate() {
@@ -558,7 +601,8 @@ async fn zoned_timestamps_match_datafusion() {
         let session_zone = ["Asia/Seoul", "UTC"][run % 2];
         let count = create_rows(&writer, *seed, session_zone).await;
         println!("seed {seed}, {count} rows, sessions in {session_zone}");
-        let tables = Tables::new(pool(port).await, "zoned").await;
+        let local_times = Tables::new(pool(port).await, "zoned", AtTimeZone::LocalTime).await;
+        let casts = Tables::new(pool(port).await, "zoned", AtTimeZone::Cast).await;
         let mut rng = StdRng::seed_from_u64(*seed);
         for (zone_at, zone) in ZONES.into_iter().enumerate() {
             let mut units = vec!["day", "week", "month", "quarter", "year"];
@@ -571,24 +615,31 @@ async fn zoned_timestamps_match_datafusion() {
                     if !all && (shape + zone_at) % seeds.len() != run {
                         continue;
                     }
-                    match tables.check(&query).await {
-                        Ok(Checked {
-                            outcome,
-                            filtered,
-                            plan,
-                        }) => {
-                            filters += usize::from(filtered);
-                            *outcomes.entry(outcome).or_default() += 1;
-                            *by_shape
-                                .entry(shape)
-                                .or_default()
-                                .entry(outcome)
-                                .or_default() += 1;
-                            if zone == "Asia/Seoul" {
-                                examples.insert(shape, (query, outcome, plan));
+                    for (at_time_zone, tables) in [
+                        (AtTimeZone::LocalTime, &local_times),
+                        (AtTimeZone::Cast, &casts),
+                    ] {
+                        match tables.check(&query).await {
+                            Ok(Checked {
+                                outcome,
+                                filtered,
+                                plan,
+                            }) => {
+                                let form = at_time_zone as usize;
+                                filters[form] += usize::from(filtered);
+                                *outcomes[form].entry(outcome).or_default() += 1;
+                                *by_shape
+                                    .entry((shape, form))
+                                    .or_default()
+                                    .entry(outcome)
+                                    .or_default() += 1;
+                                if zone == "Asia/Seoul" {
+                                    examples.insert((shape, form), (query.clone(), outcome, plan));
+                                }
                             }
+                            Err(failure) => failures
+                                .push(format!("with seed {seed} and {at_time_zone:?}: {failure}")),
                         }
-                        Err(failure) => failures.push(format!("with seed {seed}: {failure}")),
                     }
                 }
             }
@@ -596,19 +647,21 @@ async fn zoned_timestamps_match_datafusion() {
     }
     for (shape, (query, outcome, plan)) in &examples {
         println!(
-            "{shape} {outcome:?} {:?}\n  {query}\n{plan}",
+            "{shape:?} {outcome:?} {:?}\n  {query}\n{plan}",
             by_shape[shape]
         );
     }
     println!(
-        "{outcomes:?}, {filters} scans with a filter, {} failures",
+        "{outcomes:?}, {filters:?} scans with a filter, {} failures",
         failures.len()
     );
     for failure in failures.iter().take(25) {
         println!("FAILED {failure}");
     }
     assert!(failures.is_empty(), "{} queries differ", failures.len());
-    assert!(outcomes[&Outcome::Pushed] > 0 && outcomes[&Outcome::Split] > 0 && filters > 0);
+    for (outcomes, filters) in outcomes.iter().zip(filters) {
+        assert!(outcomes[&Outcome::Pushed] > 0 && outcomes[&Outcome::Split] > 0 && filters > 0);
+    }
     if let Some(container) = container {
         container.remove().await.expect("remove container");
     }
@@ -661,25 +714,32 @@ async fn an_engine_that_is_not_postgres_keeps_zoned_timestamps_local() {
         )
         .await
         .expect("create");
-    let tables = Tables::new(pool, "zoned").await;
     let query = "SELECT date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS d, count(*) AS n \
                  FROM t GROUP BY 1 ORDER BY 1";
-    let (batches, plan) = Tables::run(&tables.federated, query).await.expect(query);
-    assert_eq!(
-        rows(&batches, true),
-        [
-            "2026-12-13T00:00:00+09:00 | 2",
-            "2026-12-14T00:00:00+09:00 | 1",
-            "NULL | 1"
-        ],
-        "{plan}"
-    );
-    let checked = tables.check(query).await.expect(query);
-    assert_eq!(checked.outcome, Outcome::Split, "{plan}");
-    // What names no zone is still sent.
-    let sent = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-13T00:00:00Z'";
-    let checked = tables.check(sent).await.expect(sent);
-    assert_eq!(checked.outcome, Outcome::Pushed, "{}", checked.plan);
+    let provider = PostgresTableFactory::new(Arc::new(pool))
+        .table_provider("zoned".into())
+        .await
+        .expect("table provider");
+    // The start of the day as a local time, and as an instant in the zone.
+    for (at_time_zone, offset) in [(AtTimeZone::LocalTime, ""), (AtTimeZone::Cast, "+09:00")] {
+        let tables = Tables::of(Arc::clone(&provider), at_time_zone).await;
+        let (batches, plan) = Tables::run(&tables.federated, query).await.expect(query);
+        assert_eq!(
+            rows(&batches, true),
+            [
+                format!("2026-12-13T00:00:00{offset} | 2"),
+                format!("2026-12-14T00:00:00{offset} | 1"),
+                "NULL | 1".to_string(),
+            ],
+            "{plan}"
+        );
+        let checked = tables.check(query).await.expect(query);
+        assert_eq!(checked.outcome, Outcome::Split, "{plan}");
+        // What names no zone is still sent.
+        let sent = "SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-13T00:00:00Z'";
+        let checked = tables.check(sent).await.expect(sent);
+        assert_eq!(checked.outcome, Outcome::Pushed, "{}", checked.plan);
+    }
     container.remove().await.expect("remove container");
 }
 
@@ -711,7 +771,7 @@ async fn text_with_an_offset_matches_datafusion() {
             ))
             .await
             .expect("create");
-        let tables = Tables::new(pool(port).await, "offsets").await;
+        let tables = Tables::new(pool(port).await, "offsets", AtTimeZone::LocalTime).await;
         let (pushed, split, invalid) = (Outcome::Pushed, Outcome::Split, Outcome::Invalid);
         for (query, outcome) in [
             ("SELECT id FROM t WHERE ts < TIMESTAMPTZ '2026-12-05T00:00:00.6+09:00'", pushed),
@@ -845,7 +905,7 @@ async fn text_with_an_offset_matches_datafusion() {
         let declared = PostgresTableFactory::new(Arc::new(pool(port).await))
             .table_provider_with_schema("offsets".into(), Arc::new(Schema::new(fields.to_vec())))
             .expect("table provider");
-        let tables = Tables::of(declared).await;
+        let tables = Tables::of(declared, AtTimeZone::LocalTime).await;
         for query in [
             "SELECT count(*) AS n FROM t",
             "SELECT id, ts FROM t WHERE ts >= '2026-12-05 00:00:00.6' ORDER BY ts",

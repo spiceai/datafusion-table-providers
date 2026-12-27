@@ -15,13 +15,14 @@ use datafusion::{
 };
 
 use crate::sql::sql_provider_datafusion::{expr, plan_sql_scan, project_schema_safe, SqlExec};
+use crate::util::zoned_timestamps::holds_at_time_zone;
 
 use super::ClickHouseTable;
 
 impl ClickHouseTable {
     fn build_sql(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<String> {
@@ -80,11 +81,15 @@ impl TableProvider for ClickHouseTable {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
+        // `build_sql` writes the filters with this, so what it refuses is not pushed.
+        let unparser = Unparser::new(self.dialect.as_ref());
         let filter_push_down: Vec<TableProviderFilterPushDown> = filters
             .iter()
             .map(|f| match expr::to_sql_with_engine(f, None) {
-                Ok(_) => TableProviderFilterPushDown::Exact,
-                Err(_) => TableProviderFilterPushDown::Unsupported,
+                Ok(_) if !holds_at_time_zone(f) && unparser.expr_to_sql(f).is_ok() => {
+                    TableProviderFilterPushDown::Exact
+                }
+                _ => TableProviderFilterPushDown::Unsupported,
             })
             .collect();
         Ok(filter_push_down)
@@ -93,7 +98,7 @@ impl TableProvider for ClickHouseTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -158,6 +163,58 @@ mod tests {
             schema,
             Constraints::default(),
         )
+    }
+
+    /// `ClickHouse` has another `timezone` function, which gives the name of a zone.
+    #[test]
+    fn at_time_zone_runs_in_datafusion() {
+        use datafusion::{
+            datasource::provider_as_source,
+            logical_expr::LogicalPlanBuilder,
+            prelude::{cast, col, lit},
+        };
+        use datafusion_federation::sql::SQLExecutor;
+
+        let table = Arc::new(new_clickhouse_table(None));
+        let time = cast(
+            col("name"),
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Second, None),
+        );
+        let local = datafusion::functions::datetime::timezone().call(vec![lit("UTC"), time]);
+        let provider: Arc<dyn TableProvider> = Arc::<ClickHouseTable>::clone(&table);
+        for (filter, is_sent) in [
+            (local.is_not_null(), false),
+            (col("id").eq(lit(1_u32)), true),
+        ] {
+            let pushed =
+                TableProvider::supports_filters_pushdown(&*table, &[&filter]).expect("asked");
+            assert_eq!(pushed == [TableProviderFilterPushDown::Exact], is_sent);
+            let plan =
+                LogicalPlanBuilder::scan("t", provider_as_source(Arc::clone(&provider)), None)
+                    .and_then(|scan| scan.filter(filter))
+                    .and_then(LogicalPlanBuilder::build)
+                    .expect("plan");
+            assert_eq!(table.can_execute_plan(&plan), is_sent, "{plan}");
+        }
+    }
+
+    /// `ClickHouse` has no `= ANY` over an array, and is not `DataFusion`.
+    #[cfg(feature = "clickhouse-federation")]
+    #[test]
+    fn array_comparison_runs_in_datafusion() {
+        use crate::sql::sql_provider_datafusion::federation::test_plans;
+
+        let mut table = new_clickhouse_table(None);
+        table.schema = test_plans::schema();
+        test_plans::assert_is_not_taken_for_datafusion(&table, "clickhouse");
+
+        // A filter that the scan accepts is one that it can write.
+        let filter = test_plans::eq_any();
+        let pushed = TableProvider::supports_filters_pushdown(&table, &[&filter]).expect("asked");
+        assert_eq!(
+            pushed == [TableProviderFilterPushDown::Exact],
+            table.build_sql(None, &[filter], None).is_ok()
+        );
     }
 
     #[test]

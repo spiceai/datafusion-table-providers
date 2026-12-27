@@ -792,7 +792,7 @@ async fn test_sqlite_scan_keeps_a_refused_filter_out_of_the_sql() {
     let state = ctx.state();
     let filters = [col("b").eq(lit("a\\b")), col("n").gt(lit(0_i64))];
     let plan = table
-        .scan(&state, Some(&vec![1]), &filters, Some(10))
+        .scan(&state, Some(&[1]), &filters, Some(10))
         .await
         .expect("scan should plan");
     let plan = DefaultPhysicalPlanner::default()

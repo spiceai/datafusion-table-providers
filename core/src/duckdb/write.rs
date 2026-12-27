@@ -1,4 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, sync::Arc};
 
 use crate::duckdb::DuckDB;
@@ -16,9 +15,9 @@ use crate::util::{
     retriable_error::{check_and_mark_retriable_error, to_retriable_data_write_error},
 };
 use arrow::array::RecordBatchReader;
-use arrow::ffi_stream::FFI_ArrowArrayStream;
+use arrow::compute::cast;
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType, Schema};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::TableReference;
@@ -38,7 +37,7 @@ use snafu::prelude::*;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
 
-use super::creator::{TableDefinition, TableManager, ViewCreator};
+use super::creator::{TableDefinition, TableManager};
 use super::file_swap;
 use super::upsert_groups;
 use super::write_settings::DuckDBWriteSettings;
@@ -223,7 +222,7 @@ impl TableProvider for DuckDBTableWriter {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1007,33 +1006,77 @@ pub(super) fn write_to_table(
     )
 }
 
-/// One `INSERT INTO table SELECT * FROM <arrow scan of reader>` statement.
+/// Stage one reader at a time so conflicts are resolved in a single destination insert.
 fn insert_from_reader(
     table: &TableManager,
     tx: &Transaction<'_>,
     reader: Box<dyn RecordBatchReader + Send>,
     on_conflict: Option<&OnConflict>,
 ) -> datafusion::common::Result<u64> {
-    let stream = FFI_ArrowArrayStream::new(reader);
-
-    let current_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context(super::UnableToGetSystemTimeSnafu)
-        .map_err(to_datafusion_error)?
-        .as_millis();
-
-    let view_name = format!("__scan_{}_{current_ts}", table.table_name());
-    tx.register_arrow_scan_view(&view_name, &stream)
-        .context(super::UnableToRegisterArrowScanViewSnafu)
+    let name = RelationName::new(format!("__datafusion_ingest_{}", rand::random::<u128>()));
+    let staging = TableManager::new(Arc::new(TableDefinition::new(
+        name,
+        table.table_definition().schema(),
+    )));
+    let sql = format!(
+        "CREATE TABLE {} AS SELECT * FROM {} LIMIT 0",
+        staging.table_name().quoted(),
+        table.table_name().quoted()
+    );
+    tx.execute(&sql, [])
+        .context(super::UnableToCreateDuckDBTableSnafu)
         .map_err(to_datafusion_error)?;
 
-    let view = ViewCreator::from_name(RelationName::new(view_name));
-    let rows = view
+    {
+        let mut appender = tx
+            .appender(staging.table_name().as_str())
+            .context(super::UnableToGetAppenderToDuckDBTableSnafu)
+            .map_err(to_datafusion_error)?;
+        for batch in reader {
+            appender
+                .append_record_batch(decode_dictionary_columns(batch?)?)
+                .context(super::UnableToInsertToDuckDBTableSnafu)
+                .map_err(to_datafusion_error)?;
+        }
+        appender
+            .flush()
+            .context(super::UnableToInsertToDuckDBTableSnafu)
+            .map_err(to_datafusion_error)?;
+    }
+
+    let rows = staging
         .insert_into(table, tx, on_conflict)
         .map_err(to_datafusion_error)?;
-    view.drop(tx).map_err(to_datafusion_error)?;
+    staging.delete_table(tx).map_err(to_datafusion_error)?;
+    Ok(rows)
+}
 
-    Ok(rows as u64)
+// The DuckDB appender accepts the value type but cannot write dictionary arrays.
+fn decode_dictionary_columns(batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Dictionary(_, _)))
+    {
+        return Ok(batch);
+    }
+
+    let mut fields = schema.fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    for (field, column) in fields.iter_mut().zip(&mut columns) {
+        if let DataType::Dictionary(_, value_type) = field.data_type() {
+            *column = cast(column, value_type)?;
+            *field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(value_type.as_ref().clone()),
+            );
+        }
+    }
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns)
 }
 
 /// Executes an ANALYZE statement to update query optimizer statistics.
