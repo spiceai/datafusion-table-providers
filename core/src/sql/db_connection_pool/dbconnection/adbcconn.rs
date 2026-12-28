@@ -250,46 +250,8 @@ where
 
         let mut tables = vec![];
         for batch in result {
-            // Process each batch to extract table names
-            //
-            // Schema is as follows:
-            // 0: CATALOG_NAME
-            // 1: list<DB_SCHEMA_SCHEMA>
-            //
-            // DB_SCHEMA_SCHEMA is as follows:
-            // 0: SCHEMA_NAME
-            // 1: list<TABLE_INFO>
-            //
-            // TABLE_INFO is as follows:
-            // 0: TABLE_NAME
-            // 1: TABLE_TYPE
-            // 2: list<COLUMN_SCHEMA>
-            // 3: list<CONSTRAINT_SCHEMA>
-            //
-            // so we need to drill down to the table names
-            let b = batch.boxed().context(super::UnableToGetTablesSnafu)?;
-            b.column(1).as_list::<i32>().iter().for_each(|value| {
-                if let Some(db_schema_schema) = value {
-                    db_schema_schema
-                        .as_struct()
-                        .column(1)
-                        .as_list::<i32>()
-                        .iter()
-                        .for_each(|table_info| {
-                            if let Some(table_struct) = table_info {
-                                tables.extend(
-                                    table_struct
-                                        .as_struct()
-                                        .column(0)
-                                        .as_string::<i32>()
-                                        .iter()
-                                        .flatten()
-                                        .map(|name| name.to_string()),
-                                );
-                            }
-                        })
-                }
-            })
+            let batch = batch.boxed().context(super::UnableToGetTablesSnafu)?;
+            tables.extend(tables_in_schema(&batch, schema));
         }
 
         Ok(tables)
@@ -706,6 +668,49 @@ fn contains_keyword(sql: &str, keyword: &str) -> bool {
         })
 }
 
+/// The names of the tables a `get_objects` batch lists in exactly `schema`.
+///
+/// ADBC reads the schema passed to `get_objects` as a `LIKE` pattern, so a request for `a_b`
+/// also returns the tables of `axb`.
+fn tables_in_schema(batch: &RecordBatch, schema: &str) -> Vec<String> {
+    // Schema is as follows:
+    // 0: CATALOG_NAME
+    // 1: list<DB_SCHEMA_SCHEMA>
+    //
+    // DB_SCHEMA_SCHEMA is as follows:
+    // 0: SCHEMA_NAME
+    // 1: list<TABLE_INFO>
+    //
+    // TABLE_INFO is as follows:
+    // 0: TABLE_NAME
+    // 1: TABLE_TYPE
+    // 2: list<COLUMN_SCHEMA>
+    // 3: list<CONSTRAINT_SCHEMA>
+    let mut tables = vec![];
+    for db_schemas in batch.column(1).as_list::<i32>().iter().flatten() {
+        let db_schemas = db_schemas.as_struct();
+        let names = db_schemas.column(0).as_string::<i32>();
+        let table_lists = db_schemas.column(1).as_list::<i32>();
+        for (name, table_infos) in names.iter().zip(table_lists.iter()) {
+            let (Some(name), Some(table_infos)) = (name, table_infos) else {
+                continue;
+            };
+            if name == schema {
+                tables.extend(
+                    table_infos
+                        .as_struct()
+                        .column(0)
+                        .as_string::<i32>()
+                        .iter()
+                        .flatten()
+                        .map(ToString::to_string),
+                );
+            }
+        }
+    }
+    tables
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,10 +719,67 @@ mod tests {
         InfoCode, ObjectDepth, OptionConnection, OptionDatabase, OptionStatement, OptionValue,
     };
     use adbc_core::{Optionable, PartitionedResult};
-    use arrow_schema::Schema;
+    use arrow::array::{Array, ArrayRef, ListArray, StringArray, StructArray};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field, Schema};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
+
+    /// `get_objects` answers a request for `a_b` with every schema `LIKE 'a_b'` matches.
+    #[test]
+    fn tables_come_only_from_the_schema_asked_for() {
+        let list = |values: ArrayRef, lengths: &[usize], valid: Option<Vec<bool>>| {
+            ListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::from_lengths(lengths.iter().copied()),
+                values,
+                valid.map(NullBuffer::from),
+            )
+        };
+        let table_names: ArrayRef = Arc::new(StringArray::from(vec!["t", "u", "x", "no_schema"]));
+        let tables = StructArray::from(vec![(
+            Arc::new(Field::new("table_name", DataType::Utf8, false)),
+            table_names,
+        )]);
+        let table_lists: ArrayRef = Arc::new(list(
+            Arc::new(tables),
+            &[2, 1, 0, 1],
+            Some(vec![true, true, false, true]),
+        ));
+        let schema_names: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("a_b"),
+            Some("axb"),
+            Some("empty"),
+            None,
+        ]));
+        let db_schemas = StructArray::from(vec![
+            (
+                Arc::new(Field::new("db_schema_name", DataType::Utf8, true)),
+                schema_names,
+            ),
+            (
+                Arc::new(Field::new(
+                    "db_schema_tables",
+                    table_lists.data_type().clone(),
+                    true,
+                )),
+                table_lists,
+            ),
+        ]);
+        let catalogs: ArrayRef = Arc::new(StringArray::from(vec!["db"]));
+        let catalog_schemas: ArrayRef = Arc::new(list(Arc::new(db_schemas), &[4], None));
+        let batch = RecordBatch::try_from_iter([
+            ("catalog_name", catalogs),
+            ("catalog_db_schemas", catalog_schemas),
+        ])
+        .expect("the batch should build");
+
+        assert_eq!(tables_in_schema(&batch, "a_b"), ["t", "u"]);
+        assert_eq!(tables_in_schema(&batch, "axb"), ["x"]);
+        assert!(tables_in_schema(&batch, "empty").is_empty());
+        assert!(tables_in_schema(&batch, "a%").is_empty());
+    }
 
     const SAME_NAME_JOIN: &str = "SELECT a.id, b.id FROM t AS a INNER JOIN t AS b ON (a.id = b.id)";
 
