@@ -1946,6 +1946,10 @@ fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128
 fn numeric_text_coefficient_256(text: &str, precision: u8, scale: i8) -> Result<i256, NumericFit> {
     let (negative, digits, round_away_from_zero) = numeric_text_digits(text, scale);
     let digits = digits.trim_start_matches('0');
+    // `i256` parses by recursion, too deep for the 131072 digits a value can have.
+    if digits.len() > usize::from(precision) {
+        return Err(NumericFit::PrecisionTooNarrow);
+    }
     let mut coefficient: i256 = if digits.is_empty() {
         i256::ZERO
     } else {
@@ -2337,6 +2341,8 @@ mod tests {
             (format!("{}.5", "9".repeat(42)), 42),
             (format!("{}.5", "9".repeat(76)), 76),
             ("9".repeat(78), 76),
+            // The most digits PostgreSQL stores before the point.
+            ("9".repeat(131_072), 42),
         ] {
             assert_eq!(
                 numeric_text_coefficient_256(&text, precision, 0),
