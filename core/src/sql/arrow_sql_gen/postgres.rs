@@ -1901,7 +1901,7 @@ fn append_numeric_to_destination(
                     let coefficient = numeric_text_coefficient_256(&text, *precision, *scale)
                         .map_err(|NumericFit::PrecisionTooNarrow| {
                             NumericValueTooLargeSnafu {
-                                column: field.name().clone(),
+                                column,
                                 column_precision: *precision,
                                 column_scale: *scale,
                             }
