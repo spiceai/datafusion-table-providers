@@ -6,14 +6,14 @@ use crate::sql::arrow_sql_gen::arrow::map_data_type_to_array_builder_optional;
 use crate::sql::arrow_sql_gen::statement::map_data_type_to_column_type;
 use arrow::array::{
     new_null_array, Array, ArrayBuilder, ArrayRef, BinaryBuilder, BooleanBuilder, Date32Builder,
-    Decimal128Builder, FixedSizeListBuilder, Float32Builder, Float64Builder, Int16Builder,
-    Int32Builder, Int64Builder, Int8Builder, IntervalMonthDayNanoBuilder, LargeBinaryBuilder,
-    LargeStringBuilder, ListBuilder, RecordBatch, RecordBatchOptions, StringArray, StringBuilder,
-    StringDictionaryBuilder, StructBuilder, Time64NanosecondBuilder, TimestampNanosecondBuilder,
-    UInt32Builder,
+    Decimal128Builder, Decimal256Builder, FixedSizeListBuilder, Float32Builder, Float64Builder,
+    Int16Builder, Int32Builder, Int64Builder, Int8Builder, IntervalMonthDayNanoBuilder,
+    LargeBinaryBuilder, LargeStringBuilder, ListBuilder, RecordBatch, RecordBatchOptions,
+    StringArray, StringBuilder, StringDictionaryBuilder, StructBuilder, Time64NanosecondBuilder,
+    TimestampNanosecondBuilder, UInt32Builder,
 };
 use arrow::datatypes::{
-    DataType, Date32Type, Field, Int8Type, IntervalMonthDayNanoType, IntervalUnit, Schema,
+    i256, DataType, Date32Type, Field, Int8Type, IntervalMonthDayNanoType, IntervalUnit, Schema,
     SchemaRef, TimeUnit,
 };
 use arrow_json::ReaderBuilder;
@@ -366,7 +366,10 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     // `append_numeric_to_destination`, which reads every
                     // scalar `NUMERIC` from those digits.
                     Some(
-                        destination @ (DataType::Float64 | DataType::Float32 | DataType::Int64),
+                        destination @ (DataType::Float64
+                        | DataType::Float32
+                        | DataType::Int64
+                        | DataType::Decimal256(_, _)),
                     ) => Some(destination.clone()),
                     // Undeclared scale: see `NUMERIC_UNDECLARED_SCALE`.
                     _ => {
@@ -1866,6 +1869,31 @@ fn append_numeric_to_destination(
                 None => builder.append_null(),
             }
         }
+        // What an aggregate over a `Decimal128` of many digits is planned as.
+        DataType::Decimal256(precision, scale) => {
+            let Some(builder) = builder.as_any_mut().downcast_mut::<Decimal256Builder>() else {
+                return FailedToDowncastBuilderSnafu {
+                    postgres_type: format!("{}", Type::NUMERIC),
+                }
+                .fail();
+            };
+            match value {
+                Some(NumericText::Finite(text)) => {
+                    let coefficient = numeric_text_coefficient_256(&text, *precision, *scale)
+                        .map_err(|NumericFit::PrecisionTooNarrow| {
+                            NumericValueTooLargeSnafu {
+                                column: field.name().clone(),
+                                column_precision: *precision,
+                                column_scale: *scale,
+                            }
+                            .build()
+                        })?;
+                    builder.append_value(coefficient);
+                }
+                Some(value) => return Err(not_representable(&value)),
+                None => builder.append_null(),
+            }
+        }
         other => {
             return FailedToDowncastBuilderSnafu {
                 postgres_type: format!("{} read as {other}", Type::NUMERIC),
@@ -1892,6 +1920,55 @@ fn append_numeric_to_destination(
 /// a `numeric` column, say — lands on a `Decimal128(38, s)` it fits with every
 /// digit intact instead of being rounded on decode without a word.
 fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128, NumericFit> {
+    let (negative, digits, round_away_from_zero) = numeric_text_digits(text, scale);
+    let digits = digits.trim_start_matches('0');
+    let mut coefficient: i128 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_err(|_| NumericFit::PrecisionTooNarrow)?
+    };
+    if round_away_from_zero {
+        coefficient = coefficient
+            .checked_add(1)
+            .ok_or(NumericFit::PrecisionTooNarrow)?;
+    }
+
+    let limit = 10u128
+        .checked_pow(u32::from(precision))
+        .ok_or(NumericFit::PrecisionTooNarrow)?;
+    if coefficient.unsigned_abs() >= limit {
+        return Err(NumericFit::PrecisionTooNarrow);
+    }
+    Ok(if negative { -coefficient } else { coefficient })
+}
+
+/// `numeric_text_coefficient` for a `Decimal256`.
+fn numeric_text_coefficient_256(text: &str, precision: u8, scale: i8) -> Result<i256, NumericFit> {
+    let (negative, digits, round_away_from_zero) = numeric_text_digits(text, scale);
+    let digits = digits.trim_start_matches('0');
+    let mut coefficient: i256 = if digits.is_empty() {
+        i256::ZERO
+    } else {
+        digits.parse().map_err(|_| NumericFit::PrecisionTooNarrow)?
+    };
+    if round_away_from_zero {
+        coefficient = coefficient
+            .checked_add(i256::ONE)
+            .ok_or(NumericFit::PrecisionTooNarrow)?;
+    }
+
+    let limit = i256::from_i128(10)
+        .checked_pow(u32::from(precision))
+        .ok_or(NumericFit::PrecisionTooNarrow)?;
+    if coefficient >= limit {
+        return Err(NumericFit::PrecisionTooNarrow);
+    }
+    Ok(if negative { -coefficient } else { coefficient })
+}
+
+/// Whether a finite `NumericText` is negative, the digits of its coefficient at
+/// `scale`, and whether the digits dropped below it round that away from zero.
+fn numeric_text_digits(text: &str, scale: i8) -> (bool, String, bool) {
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -1930,29 +2007,11 @@ fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128
         }
     };
 
-    let kept = kept.trim_start_matches('0');
-    let mut coefficient: i128 = if kept.is_empty() {
-        0
-    } else {
-        kept.parse().map_err(|_| NumericFit::PrecisionTooNarrow)?
-    };
     let round_away_from_zero = dropped
         .as_bytes()
         .first()
         .is_some_and(|digit| *digit >= b'5');
-    if round_away_from_zero {
-        coefficient = coefficient
-            .checked_add(1)
-            .ok_or(NumericFit::PrecisionTooNarrow)?;
-    }
-
-    let limit = 10u128
-        .checked_pow(u32::from(precision))
-        .ok_or(NumericFit::PrecisionTooNarrow)?;
-    if coefficient.unsigned_abs() >= limit {
-        return Err(NumericFit::PrecisionTooNarrow);
-    }
-    Ok(if negative { -coefficient } else { coefficient })
+    (negative, kept, round_away_from_zero)
 }
 
 fn get_decimal_array_column_precision_and_scale(
@@ -2255,6 +2314,36 @@ mod tests {
             numeric_text_coefficient(&format!("{}.5", "9".repeat(37)), 38, 0),
             Ok(10_i128.pow(37))
         );
+    }
+
+    #[test]
+    fn numeric_text_coefficient_256_holds_what_128_bits_cannot() {
+        let digits = |count: usize| "9".repeat(count).parse::<i256>().expect("fits");
+        assert_eq!(
+            numeric_text_coefficient_256("-1.2350", 42, 2),
+            Ok(i256::from_i128(-124))
+        );
+        assert_eq!(numeric_text_coefficient_256("0", 42, 34), Ok(i256::ZERO));
+        assert_eq!(
+            numeric_text_coefficient_256(&"9".repeat(42), 42, 0),
+            Ok(digits(42))
+        );
+        assert_eq!(
+            numeric_text_coefficient_256(&"9".repeat(76), 76, 0),
+            Ok(digits(76))
+        );
+        for (text, precision) in [
+            ("9".repeat(43), 42),
+            (format!("{}.5", "9".repeat(42)), 42),
+            (format!("{}.5", "9".repeat(76)), 76),
+            ("9".repeat(78), 76),
+        ] {
+            assert_eq!(
+                numeric_text_coefficient_256(&text, precision, 0),
+                Err(NumericFit::PrecisionTooNarrow),
+                "{text}"
+            );
+        }
     }
 
     #[test]
