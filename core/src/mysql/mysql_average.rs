@@ -1,26 +1,33 @@
-//! Sends `avg` of an integer to MySQL as the average of a `DOUBLE`.
+//! Sends `avg` of an integer to MySQL as the average of a decimal with digits to spare.
 //!
 //! DataFusion averages integers as `Float64`. MySQL averages them as a `DECIMAL` with
 //! `div_precision_increment` (4) decimals, so the average of a one and 49,999 zeros is `0.0000`
 //! there. A statement is federated before DataFusion's type coercion, so nothing has cast the
 //! argument yet.
+//!
+//! A `DOUBLE` argument would lose what MySQL's exact average keeps: a sum past 2^53, a tie such as
+//! `ROUND(2.5)`, and the incremental evaluation of a moving window.
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::DFSchema;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{lit, Expr, ExprSchemable, Extension, LogicalPlan};
+use datafusion::logical_expr::{cast, Expr, ExprSchemable, Extension, LogicalPlan};
 use datafusion_federation::FederatedPlanNode;
 
-/// Rewrites `avg(i)` to `avg(i * 1E0)` for every integer `i` in a federated statement, and keeps
-/// the names of its columns. MySQL before 8.0.17 has no `CAST(… AS DOUBLE)`.
+/// Holds every `BIGINT UNSIGNED`, and gives the average 20 decimals.
+const AVERAGED_INTEGER: DataType = DataType::Decimal128(36, 16);
+
+/// Rewrites `avg(i)` to `avg(CAST(i AS DECIMAL(36,16)))` for every integer `i` in a federated
+/// statement, and keeps the names and types of its columns.
 ///
 /// # Errors
 ///
 /// Returns an error if the plan cannot be rebuilt around a rewritten expression.
-pub(crate) fn average_integers_as_doubles(plan: LogicalPlan) -> Result<LogicalPlan> {
+pub(crate) fn average_integers_as_decimals(plan: LogicalPlan) -> Result<LogicalPlan> {
     let LogicalPlan::Extension(extension) = &plan else {
         return rewrite_averages(plan);
     };
@@ -48,14 +55,14 @@ fn rewrite_averages(plan: LogicalPlan) -> Result<LogicalPlan> {
         node.map_expressions(|expr| {
             let name = names.save(&expr);
             Ok(expr
-                .transform_up(|expr| Ok(average_as_double(expr, &schema)))?
+                .transform_up(|expr| Ok(average_as_decimal(expr, &schema)))?
                 .update_data(|expr| name.restore(expr)))
         })
     })
     .map(|plan| plan.data)
 }
 
-fn average_as_double(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
+fn average_as_decimal(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
     let args = match &mut expr {
         Expr::AggregateFunction(call) if call.func.name() == "avg" => &mut call.params.args,
         Expr::WindowFunction(call) if call.fun.name() == "avg" => &mut call.params.args,
@@ -70,7 +77,7 @@ fn average_as_double(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
     {
         return Transformed::no(expr);
     }
-    *arg = std::mem::take(arg) * lit(1.0_f64);
+    *arg = cast(std::mem::take(arg), AVERAGED_INTEGER);
     Transformed::yes(expr)
 }
 
@@ -90,11 +97,17 @@ mod tests {
             .await
             .expect("table to be created");
         for (select, expected) in [
-            ("avg(i)", "avg((`t`.`i` * 1E0))"),
-            ("avg(u)", "avg((`t`.`u` * 1E0))"),
-            ("avg(i + 1)", "avg(((`t`.`i` + 1) * 1E0))"),
-            ("avg(DISTINCT i)", "avg(DISTINCT (`t`.`i` * 1E0))"),
-            ("avg(i) OVER ()", "avg((`t`.`i` * 1E0)) OVER"),
+            ("avg(i)", "avg(CAST(`t`.`i` AS DECIMAL(36,16)))"),
+            ("avg(u)", "avg(CAST(`t`.`u` AS DECIMAL(36,16)))"),
+            ("avg(i + 1)", "avg(CAST((`t`.`i` + 1) AS DECIMAL(36,16)))"),
+            (
+                "avg(DISTINCT i)",
+                "avg(DISTINCT CAST(`t`.`i` AS DECIMAL(36,16)))",
+            ),
+            (
+                "avg(i) OVER ()",
+                "avg(CAST(`t`.`i` AS DECIMAL(36,16))) OVER",
+            ),
             ("avg(f)", "avg(`t`.`f`)"),
             ("avg(d)", "avg(`t`.`d`)"),
             ("sum(i)", "sum(`t`.`i`)"),
@@ -105,7 +118,7 @@ mod tests {
                 .expect("query to plan")
                 .into_unoptimized_plan();
             let schema = Arc::clone(plan.schema());
-            let rewritten = average_integers_as_doubles(plan).expect("plan to be rewritten");
+            let rewritten = average_integers_as_decimals(plan).expect("plan to be rewritten");
             assert_eq!(rewritten.schema(), &schema, "{select}");
             let sql = Unparser::new(&MySqlDialect {})
                 .plan_to_sql(&rewritten)
@@ -119,9 +132,13 @@ mod tests {
             .expect("query to plan")
             .into_unoptimized_plan();
         let sql = Unparser::new(&MySqlDialect {})
-            .plan_to_sql(&average_integers_as_doubles(subquery).expect("plan to be rewritten"))
+            .plan_to_sql(&average_integers_as_decimals(subquery).expect("plan to be rewritten"))
             .expect("plan to unparse")
             .to_string();
-        assert_eq!(sql.matches("avg((`t`.`i` * 1E0))").count(), 2, "{sql}");
+        assert_eq!(
+            sql.matches("avg(CAST(`t`.`i` AS DECIMAL(36,16)))").count(),
+            2,
+            "{sql}"
+        );
     }
 }

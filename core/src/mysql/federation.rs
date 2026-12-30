@@ -16,7 +16,7 @@ use futures::TryStreamExt;
 use snafu::ResultExt;
 use std::sync::Arc;
 
-use super::mysql_average::average_integers_as_doubles;
+use super::mysql_average::average_integers_as_decimals;
 use super::mysql_window::MySQLWindowVisitor;
 use super::sql_table::MySQLTable;
 use datafusion::{
@@ -82,7 +82,7 @@ impl SQLExecutor for MySQLTable {
     }
 
     fn logical_optimizer(&self) -> Option<LogicalOptimizer> {
-        Some(Box::new(average_integers_as_doubles))
+        Some(Box::new(average_integers_as_decimals))
     }
 
     fn ast_analyzer(&self) -> Option<AstAnalyzer> {

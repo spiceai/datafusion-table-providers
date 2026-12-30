@@ -1121,6 +1121,39 @@ async fn test_mysql_average_of_integers_keeps_its_digits() {
         let average = batches[0].column(0).as_primitive::<Float64Type>().value(0);
         assert!((average - 0.00002).abs() < 1e-12, "{query}: {average}");
     }
+
+    // Exact sums: a DOUBLE accumulator loses the 1 beside 2^54.
+    for statement in [
+        "CREATE TABLE wide (id INT PRIMARY KEY, i BIGINT, u BIGINT UNSIGNED)",
+        "INSERT INTO wide VALUES (1, 18014398509481984, 18446744073709551615), (2, 1, 18446744073709551615), (3, -18014398509481984, 18446744073709551615), (4, 0, 18446744073709551615)",
+    ] {
+        conn.execute(statement, &[])
+            .await
+            .expect("setup statement to run");
+    }
+    ctx.register_table(
+        "wide",
+        MySQLTableFactory::new(Arc::clone(&pool))
+            .table_provider(TableReference::bare("wide"))
+            .await
+            .expect("table provider to be created"),
+    )
+    .expect("table to be registered");
+    let batches = ctx
+        .sql("SELECT avg(i), avg(u) FROM wide")
+        .await
+        .expect("query to plan")
+        .collect()
+        .await
+        .expect("query to run");
+    let average = |column: usize| {
+        batches[0]
+            .column(column)
+            .as_primitive::<Float64Type>()
+            .value(0)
+    };
+    assert_eq!(average(0), 0.25);
+    assert_eq!(average(1), 18_446_744_073_709_551_615_u64 as f64);
     mysql_container.remove().await.expect("container to stop");
 }
 
