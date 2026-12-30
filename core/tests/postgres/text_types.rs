@@ -161,6 +161,12 @@ const TEXT_TYPES: &[(&str, &[&str])] = &[
 const RANDOM_VALUES: &[(&str, &str)] = &[
     ("circle", "circle(point(f(), f()), abs(f()))"),
     ("box", "box(point(f(), f()), point(f(), f()))"),
+    // Every power of two, whose neighbors are not equally far, with both neighbors.
+    (
+        "lseg",
+        "lseg(point(2::float8 ^ (n - 1000), 2::float8 ^ (n - 1000) * (1 + 2::float8 ^ -52)), \
+         point(2::float8 ^ (n - 1000) * (1 - 2::float8 ^ -53), '5e-324'::float8 * n))",
+    ),
     // Where a halfway point between two values has few digits.
     ("lseg", "lseg(point(2 ^ 52 * (1 + random()), 2 ^ (52 + n % 60) * random()), point(-1e23 * random(), 1e22 * n))"),
     ("bit varying", "right((random() * 1e18)::bigint::bit(64)::text, 1 + n % 64)::bit varying"),

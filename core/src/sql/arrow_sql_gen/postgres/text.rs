@@ -475,17 +475,42 @@ fn shortest_digits(value: f64) -> String {
             .any(|neighbor| twice == &exact + neighbor)
     };
 
+    let is_enough = |text: &str| {
+        text.parse() == Ok(value) && (value.abs() < FIRST_SHORT_HALFWAY_POINT || !is_halfway(text))
+    };
+
     let shortest = format!("{value:e}");
     let digits = shortest.bytes().take_while(|byte| *byte != b'e');
-    let mut decimals = digits.filter(u8::is_ascii_digit).count().saturating_sub(1);
-    loop {
-        // A fixed number of digits rounds a tie to even.
-        let text = format!("{value:.decimals$e}");
-        if value.abs() < FIRST_SHORT_HALFWAY_POINT || decimals >= MAX_DECIMALS || !is_halfway(&text)
-        {
-            return text;
-        }
-        decimals += 1;
+    let decimals = digits.filter(u8::is_ascii_digit).count().saturating_sub(1);
+    // A fixed number of digits rounds a tie to even, but next to a power of two it can round to
+    // the digits of the value below.
+    let rounded = |decimals: usize| format!("{value:.decimals$e}");
+    std::iter::once(rounded(decimals))
+        .chain([shortest])
+        .chain((decimals + 1..MAX_DECIMALS).map(rounded))
+        .find(|text| is_enough(text))
+        .unwrap_or_else(|| rounded(MAX_DECIMALS))
+}
+
+/// The number `digits`, which has its point after the first digit, times ten to the `exponent`.
+fn fixed_notation(digits: &str, exponent: i32) -> String {
+    let (sign, digits) = match digits.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", digits),
+    };
+    let digits = digits.replace('.', "");
+    let zeros = "0".repeat(exponent.unsigned_abs() as usize);
+    if exponent < 0 {
+        let zeros = &zeros[1..];
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let digits = format!("{digits}{zeros}");
+    let (integer, fraction) = digits.split_at(exponent.unsigned_abs() as usize + 1);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
     }
 }
 
@@ -506,10 +531,7 @@ fn float(value: f64) -> String {
         return scientific;
     };
     if (-4..15).contains(&exponent) {
-        let digits = digits.bytes().filter(u8::is_ascii_digit).count();
-        let decimals = i32::try_from(digits).map_or(0, |digits| digits - 1 - exponent);
-        let decimals = usize::try_from(decimals).unwrap_or(0);
-        format!("{value:.decimals$}")
+        fixed_notation(digits, exponent)
     } else {
         let sign = if exponent < 0 { '-' } else { '+' };
         format!("{digits}e{sign}{:02}", exponent.unsigned_abs())
