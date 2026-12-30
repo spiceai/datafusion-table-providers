@@ -47,7 +47,18 @@ use super::DbConnection;
 use super::Result;
 
 const SCHEMA_QUERY: &str = r"
-WITH custom_type_details AS (
+WITH RECURSIVE domain_base AS (
+-- A domain's values arrive as the type it is based on, which can be a domain too.
+SELECT oid AS domain, typbasetype AS base, typtypmod AS typmod
+FROM pg_type
+WHERE typtype = 'd'
+UNION ALL
+SELECT d.domain, t.typbasetype, t.typtypmod
+FROM domain_base d
+JOIN pg_type t ON t.oid = d.base
+WHERE t.typtype = 'd'
+),
+custom_type_details AS (
 SELECT
 t.typname,
 t.typtype,
@@ -92,7 +103,7 @@ SELECT
     -- if it’s a user-defined enum or composite type then output that specific string
     WHEN t.typtype = 'e' THEN 'enum'
     WHEN t.typtype = 'c' THEN 'composite'
-    ELSE pg_catalog.format_type(a.atttypid, a.atttypmod)
+    ELSE pg_catalog.format_type(t.oid, COALESCE(base.typmod, a.atttypmod))
     END AS data_type,
     -- A foreign table's NOT NULL is an unverified promise about remote data:
     -- PostgreSQL never enforces it, so the remote can and does return NULL for
@@ -105,10 +116,10 @@ SELECT
         jsonb_build_object(
         'type', 'array',
         'element_type', (
-            SELECT pg_catalog.format_type(et.oid, a.atttypmod)
+            SELECT pg_catalog.format_type(et.oid, COALESCE(base.typmod, a.atttypmod))
             FROM pg_type t2
             JOIN pg_type et ON t2.typelem = et.oid
-            WHERE t2.oid = a.atttypid
+            WHERE t2.oid = t.oid
         ),
         -- When the array element is a composite type, carry its attributes so the
         -- array can be resolved to a List<Struct>. Null for non-composite elements.
@@ -131,7 +142,7 @@ SELECT
             )
             FROM pg_type t2
             JOIN pg_type et ON t2.typelem = et.oid
-            WHERE t2.oid = a.atttypid
+            WHERE t2.oid = t.oid
             AND et.typtype = 'c'
         )
         )
@@ -140,7 +151,12 @@ SELECT
 FROM pg_class cls
 JOIN pg_namespace ns ON cls.relnamespace = ns.oid
 JOIN pg_attribute a ON a.attrelid = cls.oid
-LEFT JOIN pg_type t ON t.oid = a.atttypid
+LEFT JOIN (
+    SELECT d.domain, d.base, d.typmod
+    FROM domain_base d
+    JOIN pg_type bt ON bt.oid = d.base AND bt.typtype <> 'd'
+) base ON base.domain = a.atttypid
+LEFT JOIN pg_type t ON t.oid = COALESCE(base.base, a.atttypid)
 LEFT JOIN custom_type_details custom ON custom.typname = t.typname
 WHERE ns.nspname = $1
     -- Named rather than optional: a caller resolving many relations at once

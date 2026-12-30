@@ -25,6 +25,7 @@ use geo_types::geometry::Point;
 use rust_decimal::Decimal;
 use sea_query::{Alias, ColumnType, SeaRc};
 use snafu::prelude::*;
+use text::PgText;
 use tokio_postgres::types::FromSql;
 use tokio_postgres::types::Kind;
 use tokio_postgres::{types::Type, Row};
@@ -33,6 +34,7 @@ pub mod builder;
 pub mod composite;
 pub mod hive_schema;
 pub mod schema;
+mod text;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -184,14 +186,11 @@ macro_rules! handle_primitive_array_type {
             }
             .fail();
         };
-        let v: Option<Vec<$value_type>> = $row
+        let v: Option<Vec<Option<$value_type>>> = $row
             .try_get($i)
             .context(FailedToGetRowValueSnafu { pg_type: $type })?;
         match v {
-            Some(v) => {
-                let v = v.into_iter().map(Some);
-                builder.append_value(v);
-            }
+            Some(v) => builder.append_value(v),
             None => builder.append_null(),
         }
     }};
@@ -234,7 +233,13 @@ macro_rules! handle_composite_types {
                     );
                 }
             )*
-            _ => unimplemented!("Unsupported field type {:?}", $field_type),
+            _ => {
+                return UnsupportedDataTypeSnafu {
+                    data_type: $pg_type.to_string(),
+                    field_name: $field_name.to_string(),
+                }
+                .fail()
+            }
         }
     }
 }
@@ -273,11 +278,46 @@ macro_rules! append_composite_fields_to_struct {
                 Float64 => (Float64Builder, f64),
                 Binary => (BinaryBuilder, Vec<u8>),
                 LargeBinary => (LargeBinaryBuilder, Vec<u8>),
-                Utf8 => (StringBuilder, String),
-                LargeUtf8 => (LargeStringBuilder, String)
+                Utf8 => (StringBuilder, PgText),
+                LargeUtf8 => (LargeStringBuilder, PgText)
             );
         }
     }};
+}
+
+/// Appends a NULL composite value: a NULL struct has a slot in each field's builder too.
+fn append_null_composite(builder: &mut StructBuilder, pg_type: &Type) -> Result<()> {
+    macro_rules! append_null_to_first_of {
+        ($field:expr, $($BuilderType:ty),*) => {
+            $(if let Some(field) = $field.as_any_mut().downcast_mut::<$BuilderType>() {
+                field.append_null();
+                continue;
+            })*
+        };
+    }
+    for field in builder.field_builders_mut() {
+        append_null_to_first_of!(
+            field,
+            BooleanBuilder,
+            Int8Builder,
+            Int16Builder,
+            Int32Builder,
+            Int64Builder,
+            UInt32Builder,
+            Float32Builder,
+            Float64Builder,
+            BinaryBuilder,
+            LargeBinaryBuilder,
+            StringBuilder,
+            LargeStringBuilder
+        );
+        return FailedToDowncastBuilderSnafu {
+            postgres_type: pg_type.to_string(),
+        }
+        .fail();
+    }
+    builder.append_null();
+    Ok(())
 }
 
 /// Arrow type for a PostgreSQL `NUMERIC` whose precision and scale the schema
@@ -925,13 +965,13 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v: Option<Vec<GeometryFromSql>> =
+                    let v: Option<Vec<Option<GeometryFromSql>>> =
                         row.try_get(i).context(FailedToGetRowValueSnafu {
                             pg_type: postgres_type.clone(),
                         })?;
                     match v {
                         Some(v) => {
-                            let v = v.into_iter().map(|item| Some(item.wkb));
+                            let v = v.into_iter().map(|item| item.map(|item| item.wkb));
                             builder.append_value(v);
                         }
                         None => builder.append_null(),
@@ -963,6 +1003,44 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         None => builder.append_null(),
                     }
                 }
+                Type::TS_VECTOR => {
+                    handle_primitive_type!(
+                        builder,
+                        Type::TS_VECTOR,
+                        LargeStringBuilder,
+                        PgText,
+                        row,
+                        i
+                    );
+                }
+                Type::TSQUERY => {
+                    handle_primitive_type!(
+                        builder,
+                        Type::TSQUERY,
+                        LargeStringBuilder,
+                        PgText,
+                        row,
+                        i
+                    );
+                }
+                _ if text::is_rendered_type(postgres_type) => {
+                    handle_primitive_type!(
+                        builder,
+                        postgres_type.clone(),
+                        StringBuilder,
+                        PgText,
+                        row,
+                        i
+                    );
+                }
+                _ if text::is_text_array(postgres_type) => handle_primitive_array_type!(
+                    postgres_type.clone(),
+                    builder,
+                    row,
+                    i,
+                    ListBuilder<StringBuilder>,
+                    PgText
+                ),
                 _ => match *postgres_type.kind() {
                     // Array of a composite type (`my_struct[]`) → List<Struct>. Each array
                     // element is a `CompositeType`; append it as a struct row in the list.
@@ -983,7 +1061,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         };
 
                         let v = row
-                            .try_get::<usize, Option<Vec<CompositeType>>>(i)
+                            .try_get::<usize, Option<Vec<Option<CompositeType>>>>(i)
                             .context(FailedToGetRowValueSnafu {
                                 pg_type: postgres_type.clone(),
                             })?;
@@ -995,6 +1073,10 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
 
                         let struct_builder = list_builder.values();
                         for composite_type in &composites {
+                            let Some(composite_type) = composite_type else {
+                                append_null_composite(struct_builder, element_type)?;
+                                continue;
+                            };
                             append_composite_fields_to_struct!(composite_type, struct_builder);
                             struct_builder.append(true);
                         }
@@ -1019,7 +1101,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         )?;
 
                         let Some(composite_type) = v else {
-                            builder.append_null();
+                            append_null_composite(builder, postgres_type)?;
                             continue;
                         };
 
@@ -1297,6 +1379,13 @@ fn map_column_type_to_data_type(column_type: &Type, field_name: &str) -> Result<
         // arrive as JSON text. Default to `Utf8`; a complex projected schema upgrades it
         // to the decoded type via `projected_json_complex_field`.
         _ if column_type.name() == "super" => Ok(Some(DataType::Utf8)),
+        Type::TS_VECTOR | Type::TSQUERY => Ok(Some(DataType::LargeUtf8)),
+        _ if text::is_rendered_type(column_type) => Ok(Some(DataType::Utf8)),
+        _ if text::is_text_array(column_type) => Ok(Some(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Utf8,
+            true,
+        ))))),
         _ => match *column_type.kind() {
             Kind::Composite(ref fields) => {
                 let mut arrow_fields = Vec::new();
