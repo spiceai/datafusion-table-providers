@@ -838,7 +838,7 @@ fn to_decimal_256(decimal: &BigDecimal) -> i256 {
 
 /// MySQL sends every `TEXT` and `BLOB` column as `MYSQL_TYPE_BLOB`, whatever its size, but gives
 /// the result of a function over one the type of its size: `UPPER(text_col)` is a
-/// `MYSQL_TYPE_MEDIUM_BLOB` and `REPEAT(s, 2)` a `MYSQL_TYPE_LONG_BLOB`.
+/// `MYSQL_TYPE_MEDIUM_BLOB`, and `REPEAT(s, n)`, whose size is not known, a `MYSQL_TYPE_LONG_BLOB`.
 fn wire_blob_type(column_type: ColumnType) -> ColumnType {
     match column_type {
         ColumnType::MYSQL_TYPE_TINY_BLOB

@@ -12,7 +12,7 @@ use rstest::{fixture, rstest};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::compute::{cast, concat_batches};
+use arrow::compute::concat_batches;
 
 use arrow::{
     array::*,
@@ -492,7 +492,7 @@ async fn test_mysql_functions_over_text(port: usize) {
     }
     let batches: Vec<RecordBatch> = conn
         .query_arrow(
-            "SELECT UPPER(name) AS u, SUBSTR(name, 5) AS s, REPEAT(code, 2) AS r, CONCAT(data, data) AS b
+            "SELECT UPPER(name) AS u, SUBSTR(name, 5) AS s, REPEAT(code, id + 1) AS r, CONCAT(data, data) AS b
              FROM text_functions ORDER BY id",
             &[],
             None,
@@ -503,28 +503,17 @@ async fn test_mysql_functions_over_text(port: usize) {
         .await
         .expect("rows to be read");
     let batch = concat_batches(&batches[0].schema(), &batches).expect("batches to concatenate");
-    let text = |name: &str| -> Vec<Option<String>> {
-        let column = batch.column_by_name(name).expect("column to exist");
-        let column = cast(column, &DataType::LargeUtf8).expect("column to be text");
-        column
-            .as_string::<i64>()
-            .iter()
-            .map(|value| value.map(str::to_string))
-            .collect()
-    };
-    let expected = |first: &str| vec![Some(first.to_string()), Some(String::new()), None];
-    assert_eq!(text("u"), expected("SAY HI"));
-    assert_eq!(text("s"), expected("hi"));
-    assert_eq!(text("r"), expected("abab"));
-    let data = cast(
-        batch.column_by_name("b").expect("column to exist"),
-        &DataType::LargeBinary,
-    )
-    .expect("column to be binary");
-    assert_eq!(
-        data.as_binary::<i64>().iter().collect::<Vec<_>>(),
-        vec![Some(&[0xFF, 0, 0xFF, 0][..]), Some(&[][..]), None]
-    );
+    let expected: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![Some("SAY HI"), Some(""), None])),
+        Arc::new(StringArray::from(vec![Some("hi"), Some(""), None])),
+        Arc::new(LargeStringArray::from(vec![Some("abab"), Some(""), None])),
+        Arc::new(BinaryArray::from(vec![
+            Some(&[0xFF, 0, 0xFF, 0][..]),
+            Some(&[][..]),
+            None,
+        ])),
+    ];
+    assert_eq!(batch.columns(), expected.as_slice());
 }
 
 async fn test_mysql_string_types(port: usize) {
