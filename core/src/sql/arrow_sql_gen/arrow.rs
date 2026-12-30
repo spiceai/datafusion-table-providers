@@ -105,6 +105,7 @@ pub fn map_data_type_to_array_builder(data_type: &DataType) -> Box<dyn ArrayBuil
                         .unwrap_or_default(),
                 )),
                 DataType::Utf8 => Box::new(ListBuilder::new(StringBuilder::new())),
+                DataType::LargeUtf8 => Box::new(ListBuilder::new(LargeStringBuilder::new())),
                 DataType::Boolean => Box::new(ListBuilder::new(BooleanBuilder::new())),
                 DataType::Binary => Box::new(ListBuilder::new(BinaryBuilder::new())),
                 // List of struct (e.g. PostgreSQL composite arrays). The list values

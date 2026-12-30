@@ -1057,7 +1057,7 @@ mod duckdb_timestamp_precision_tests {
             filters_to_sql(&filters, Some(Engine::DuckDB)).expect("filters_to_sql should succeed");
         assert_eq!(
             without_schema,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) > make_timestamptz(1767225600000500)"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) > make_timestamptz(1767225600000500)"
         );
         assert_eq!(
             surviving_ids("TIMESTAMPTZ", MICROSECOND_APART, &without_schema),
@@ -1083,7 +1083,7 @@ mod duckdb_timestamp_precision_tests {
                 .expect("filters_to_sql should succeed");
         assert_eq!(
             where_clause,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) > make_timestamptz(1767225600001000)"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) > make_timestamptz(1767225600001000)"
         );
         assert_eq!(
             surviving_ids(
@@ -1151,7 +1151,7 @@ mod duckdb_timestamp_precision_tests {
                 .expect("filters_to_sql should succeed");
         assert_eq!(
             where_clause,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) = make_timestamptz(1767225600000000)"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) = make_timestamptz(1767225600000000)"
         );
 
         // Row 1 is the date the filter names. It must go under either session timezone.

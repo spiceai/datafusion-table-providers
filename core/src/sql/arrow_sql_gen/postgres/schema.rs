@@ -47,7 +47,11 @@ pub(crate) fn pg_data_type_to_arrow_type(
     context: &ParseContext,
     variant: Option<PostgresVariant>,
 ) -> Result<DataType, ArrowError> {
-    let base_type = pg_type.split('(').next().unwrap_or(pg_type).trim();
+    let base_type = match pg_type.split('(').next().unwrap_or(pg_type).trim() {
+        // The precision comes before the rest of the name: `time(3) with time zone`.
+        "time" if pg_type.ends_with("with time zone") => "time with time zone",
+        base_type => base_type,
+    };
 
     match base_type {
         "smallint" => Ok(DataType::Int16),
@@ -83,9 +87,10 @@ pub(crate) fn pg_data_type_to_arrow_type(
             Arc::new(Field::new("item", DataType::Float64, true)),
             2,
         )),
-        "line" | "lseg" | "box" | "path" | "polygon" | "circle" => Ok(DataType::Binary),
+        // Read as the text PostgreSQL writes for the value: see `text::PgText`.
+        "line" | "lseg" | "box" | "path" | "polygon" | "circle" => Ok(DataType::Utf8),
         "inet" | "cidr" | "macaddr" => Ok(DataType::Utf8),
-        "bit" | "bit varying" => Ok(DataType::Binary),
+        "bit" | "bit varying" | "int4range" => Ok(DataType::Utf8),
         "tsvector" | "tsquery" => Ok(DataType::LargeUtf8),
         "xml" | "json" => Ok(DataType::Utf8),
         // `Name` is a 64 bytes (varchar) / internal type for object names
@@ -97,15 +102,30 @@ pub(crate) fn pg_data_type_to_arrow_type(
             DataType::Binary,
             true,
         )))),
-        "int4range" => Ok(DataType::Struct(Fields::from(vec![
-            Field::new("lower", DataType::Int32, true),
-            Field::new("upper", DataType::Int32, true),
-        ]))),
         "composite" => parse_composite_type(context, variant),
         "geometry" | "geography" => Ok(DataType::Binary),
 
         // `jsonb` is currently not supported, but if the user has set the `UnsupportedTypeAction` to `String` we'll return `Utf8`.
-        "jsonb" if context.unsupported_type_action == UnsupportedTypeAction::String => {
+        // The same goes for the other types that have no Arrow counterpart.
+        "jsonb"
+        | "time with time zone"
+        | "timetz"
+        | "macaddr8"
+        | "pg_lsn"
+        | "citext"
+        | "int8range"
+        | "numrange"
+        | "daterange"
+        | "tsrange"
+        | "tstzrange"
+        | "int4multirange"
+        | "int8multirange"
+        | "nummultirange"
+        | "datemultirange"
+        | "tsmultirange"
+        | "tstzmultirange"
+            if context.unsupported_type_action == UnsupportedTypeAction::String =>
+        {
             Ok(DataType::Utf8)
         }
         // Redshift external tables (`CREATE EXTERNAL TABLE`, Redshift Spectrum) report
@@ -476,12 +496,12 @@ mod tests {
         );
         assert_eq!(
             pg_data_type_to_arrow_type("bit(8)", &context, None).expect("Failed to convert bit(8)"),
-            DataType::Binary
+            DataType::Utf8
         );
         assert_eq!(
             pg_data_type_to_arrow_type("bit varying(64)", &context, None)
                 .expect("Failed to convert bit varying(64)"),
-            DataType::Binary
+            DataType::Utf8
         );
         assert_eq!(
             pg_data_type_to_arrow_type("numeric(10,2)", &context, None)
@@ -545,7 +565,7 @@ mod tests {
         );
         assert_eq!(
             pg_data_type_to_arrow_type("line", &context, None).expect("Failed to convert line"),
-            DataType::Binary
+            DataType::Utf8
         );
 
         // Test network address types
@@ -562,10 +582,7 @@ mod tests {
         assert_eq!(
             pg_data_type_to_arrow_type("int4range", &context, None)
                 .expect("Failed to convert int4range"),
-            DataType::Struct(Fields::from(vec![
-                Field::new("lower", DataType::Int32, true),
-                Field::new("upper", DataType::Int32, true),
-            ]))
+            DataType::Utf8
         );
 
         // Test JSON types

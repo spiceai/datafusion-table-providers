@@ -205,7 +205,7 @@ fn render_expr(expr: &Expr, engine: Option<Engine>, schema: Option<&Schema>) -> 
                 // Which operand is a timestamp is decided by its `Expr` shape, never by whether
                 // its rendered SQL starts with `TO_TIMESTAMP`. A nested comparison is itself
                 // normalized, so it renders as `TO_TIMESTAMP(..)` while being a boolean, and
-                // normalizing it emits `EPOCH_MS(<predicate>)`, for which DuckDB has no overload.
+                // normalizing it emits `epoch_us(<predicate>)`, for which DuckDB has no overload.
                 //
                 // `Minus` is included because subtraction is the only arithmetic DuckDB defines
                 // between two timestamps. `+`, `*` and `/` have no timestamp/timestamp overload
@@ -264,10 +264,10 @@ fn render_expr(expr: &Expr, engine: Option<Engine>, schema: Option<&Schema>) -> 
                         // exactly against it would trade one wrong answer for another
                         // (https://github.com/spiceai/spiceai/issues/15222).
                         //
-                        // `EPOCH_MS(..)` parenthesizes the left operand on its own.
+                        // `epoch_us(..)` parenthesizes the left operand on its own.
                         _ => {
                             return Ok(format!(
-                                "TO_TIMESTAMP(EPOCH_MS({left}) / 1000) {op} {grouped_right}"
+                                "make_timestamptz((epoch_us({left}) // 1000) * 1000) {op} {grouped_right}"
                             ));
                         }
                     }
@@ -640,7 +640,7 @@ fn duckdb_timestamp_literal(value: i64, unit: TimeUnit, expr: &Expr) -> Result<S
 enum DuckDBTimestampNormalization {
     /// Rendered as it stands.
     None,
-    /// `TO_TIMESTAMP(EPOCH_MS(<operand>) / 1000)`.
+    /// `make_timestamptz((epoch_us(<operand>) // 1000) * 1000)`.
     EpochMillis,
     /// The operand's `epoch_us` count.
     EpochMicros,
@@ -667,20 +667,24 @@ enum DuckDBTimestampNormalization {
 ///   the column is not truncated to the column's unit, and a coarse literal outside 1677–2262 does
 ///   not overflow. A subtraction yields an `INTERVAL`, which holds microseconds, so it renders the
 ///   column as `make_timestamptz(epoch_us(<operand>))`.
-/// - Compared with any other bound, a naive `TIMESTAMP` or `TIMESTAMP_NS` keeps the `EPOCH_MS`
-///   rendering below. Such a bound is rendered at a precision of its own — `handle_cast` reads a
+/// - Compared with any other bound, a naive `TIMESTAMP` or `TIMESTAMP_NS` keeps the
+///   whole-millisecond rendering below. Such a bound is rendered at a precision of its own — `handle_cast` reads a
 ///   cast through `EPOCH` — so reading the column exactly against it trades one wrong answer for
 ///   another rather than fixing it.
 /// - A naive `TIMESTAMP_S` or `TIMESTAMP_MS` carries nothing below the millisecond, so
-///   `TO_TIMESTAMP(EPOCH_MS(<operand>) / 1000)` loses nothing and is kept.
+///   `make_timestamptz((epoch_us(<operand>) // 1000) * 1000)` loses nothing and is kept.
 ///
-/// `EPOCH_MS` yields whole milliseconds, so rendering a microsecond or nanosecond column through it
-/// read `.000999` as `.000` — a comparison inside that millisecond selected the wrong rows, and a
+/// The count comes from `epoch_us`, not `EPOCH_MS`: DuckDB v2.0.1 rejects `EPOCH_MS` on a
+/// `TIMESTAMP_S`, `TIMESTAMP_MS` or `TIMESTAMP_NS` column (*"Unimplemented type for cast (INT64 ->
+/// INT64)"*) and rounds where it accepts one, so `.000999` reads as `.001`.
+///
+/// That rendering keeps whole milliseconds, so rendering a microsecond or nanosecond column through
+/// it read `.000999` as `.000` — a comparison inside that millisecond selected the wrong rows, and a
 /// `DELETE` built from one removed rows its predicate excluded
 /// (<https://github.com/spiceai/spiceai/issues/13146>).
 ///
 /// A **date** needs it for the reference frame alone. DuckDB promotes a bare `DATE` to a
-/// `TIMESTAMPTZ` at midnight in the *session's* `TimeZone`, while `EPOCH_MS` pins the same midnight
+/// `TIMESTAMPTZ` at midnight in the *session's* `TimeZone`, while `epoch_us` pins the same midnight
 /// UTC the rendered literal is in — measured against v1.5.5, `"dt" = TO_TIMESTAMP(..)` and its
 /// normalized form disagree under `America/Los_Angeles` and agree under `UTC`.
 ///
@@ -690,14 +694,13 @@ enum DuckDBTimestampNormalization {
 /// truncated a column that needed nothing done to it, silently moving which rows a comparison inside
 /// that millisecond selects.
 ///
-/// A **non-temporal** operand has no `EPOCH_MS` overload that would help it: DuckDB reads
-/// `EPOCH_MS(<integer>)` as the *constructor* and then fails on dividing a timestamp, naming neither
-/// the column nor the comparison it came from. Rendered bare it still does not bind, but the error
+/// A **non-temporal** operand has no `epoch_us` overload: DuckDB rejects `epoch_us(<integer>)`,
+/// naming neither the column nor the comparison it came from. Rendered bare it still does not bind, but the error
 /// names the types that could not be compared.
 ///
 /// A column the schema does not carry, a non-`Column` operand, or no schema at all leaves the
-/// decision where it was — `EPOCH_MS` — because that is the one rendering that binds for every type
-/// the operand could have. Only a *resolved* type chooses another.
+/// decision where it was — whole milliseconds — because that is the one rendering that binds for
+/// every temporal type the operand could have. Only a *resolved* type chooses another.
 fn duckdb_timestamp_normalization(
     expr: &Expr,
     schema: Option<&Schema>,
@@ -1332,8 +1335,8 @@ mod tests {
 
     /// A logical connective is not a timestamp comparison. The DuckDB timestamp
     /// normalization must not fire on `AND`/`OR`: the left operand of a connective is a
-    /// predicate, and wrapping a predicate in `EPOCH_MS` makes DuckDB's binder reject the
-    /// whole statement with `Binder Error: epoch_ms(BOOLEAN)`.
+    /// predicate, and wrapping a predicate in `epoch_us` makes DuckDB's binder reject the
+    /// whole statement with `Binder Error: epoch_us(BOOLEAN)`.
     #[test]
     fn test_duckdb_or_with_timestamp_right_operand_is_not_rewritten() {
         let expr = col("flag").eq(bool_lit(true)).or(col("ts").lt(ts_lit()));
@@ -1341,12 +1344,12 @@ mod tests {
         let sql = to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse");
 
         assert!(
-            !sql.contains("EPOCH_MS(\"flag\""),
-            "the boolean operand of OR must not be wrapped in EPOCH_MS: {sql}"
+            !sql.contains("epoch_us(\"flag\""),
+            "the boolean operand of OR must not be wrapped in epoch_us: {sql}"
         );
         assert_eq!(
             sql,
-            "(\"flag\" = true) OR (TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000))"
+            "(\"flag\" = true) OR (make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000))"
         );
     }
 
@@ -1357,12 +1360,12 @@ mod tests {
         let sql = to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse");
 
         assert!(
-            !sql.contains("EPOCH_MS(\"flag\""),
-            "the boolean operand of AND must not be wrapped in EPOCH_MS: {sql}"
+            !sql.contains("epoch_us(\"flag\""),
+            "the boolean operand of AND must not be wrapped in epoch_us: {sql}"
         );
         assert_eq!(
             sql,
-            "(\"flag\" = true) AND (TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000))"
+            "(\"flag\" = true) AND (make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000))"
         );
     }
 
@@ -1376,8 +1379,8 @@ mod tests {
         let sql = to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse");
 
         assert!(
-            !sql.contains("EPOCH_MS((") && !sql.contains("EPOCH_MS(\"x\""),
-            "a predicate operand must not be wrapped in EPOCH_MS: {sql}"
+            !sql.contains("epoch_us((") && !sql.contains("epoch_us(\"x\""),
+            "a predicate operand must not be wrapped in epoch_us: {sql}"
         );
     }
 
@@ -1391,7 +1394,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000)"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000)"
         );
     }
 
@@ -1903,7 +1906,7 @@ mod tests {
 
     /// A comparison whose right operand is itself a normalized comparison renders as
     /// `TO_TIMESTAMP(..)` without being a timestamp. Deciding by rendered text wrapped that
-    /// boolean in `EPOCH_MS`, which has no `BOOLEAN` overload; deciding by `Expr` shape does
+    /// boolean in `epoch_us`, which has no `BOOLEAN` overload; deciding by `Expr` shape does
     /// not. Verified against DuckDB v1.5.5: the asserted SQL evaluates, and the text-sniffed
     /// form is rejected at parse time as a chained comparison, before the binder is reached.
     #[test]
@@ -1913,12 +1916,12 @@ mod tests {
         let sql = to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse");
 
         assert!(
-            !sql.contains("EPOCH_MS(\"flag\""),
-            "a boolean operand must not be wrapped in EPOCH_MS: {sql}"
+            !sql.contains("epoch_us(\"flag\""),
+            "a boolean operand must not be wrapped in epoch_us: {sql}"
         );
         assert_eq!(
             sql,
-            "\"flag\" = (TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000))"
+            "\"flag\" = (make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000))"
         );
     }
 
@@ -1934,11 +1937,11 @@ mod tests {
 
         assert_eq!(
             sql,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) - make_timestamptz(1767225600000000)"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) - make_timestamptz(1767225600000000)"
         );
     }
 
-    /// A bare *right* operand is deliberately not normalized. Doing so would apply `EPOCH_MS`'s
+    /// A bare *right* operand is deliberately not normalized. Doing so would apply the
     /// whole-millisecond truncation to a microsecond `TIMESTAMPTZ` column that compares exactly
     /// without it, turning a loud binder error into a silently shifted comparison. DuckDB
     /// rejects this shape, which is the safe outcome.
@@ -1978,7 +1981,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < (make_timestamptz(1767225600000000) + \"delta\")"
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < (make_timestamptz(1767225600000000) + \"delta\")"
         );
     }
 
@@ -1989,11 +1992,11 @@ mod tests {
         for (expr, expected) in [
             (
                 col("ts").lt(ts_lit() - col("delta")),
-                "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < (make_timestamptz(1767225600000000) - \"delta\")",
+                "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < (make_timestamptz(1767225600000000) - \"delta\")",
             ),
             (
                 col("ts").lt(col("delta") + ts_lit()),
-                "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < (\"delta\" + make_timestamptz(1767225600000000))",
+                "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < (\"delta\" + make_timestamptz(1767225600000000))",
             ),
         ] {
             let sql = to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse");
@@ -2013,7 +2016,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "TO_TIMESTAMP(EPOCH_MS(\"x\") / 1000) - (make_timestamptz(1767225600000000) + \"delta\")"
+            "make_timestamptz((epoch_us(\"x\") // 1000) * 1000) - (make_timestamptz(1767225600000000) + \"delta\")"
         );
     }
 
@@ -2083,7 +2086,7 @@ mod tests {
             let sql = to_sql_with_engine(&expr, engine).expect("to unparse");
 
             assert!(
-                !sql.contains("EPOCH_MS"),
+                !sql.contains("epoch_us"),
                 "engine {engine:?} must not normalize: {sql}"
             );
         }
@@ -2133,11 +2136,11 @@ mod tests {
         for (unit, expected) in [
             (
                 TimeUnit::Second,
-                "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000)",
+                "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000)",
             ),
             (
                 TimeUnit::Millisecond,
-                "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000)",
+                "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000)",
             ),
             (
                 TimeUnit::Microsecond,
@@ -2161,10 +2164,10 @@ mod tests {
     }
 
     /// A naive microsecond or nanosecond column compared with a bound that is not a literal keeps
-    /// the `EPOCH_MS` rendering, byte for byte; a subtraction from a literal only pins the frame,
+    /// the whole-millisecond rendering, byte for byte; a subtraction from a literal only pins the frame,
     /// since its `INTERVAL` result holds microseconds.
     #[test]
-    fn test_duckdb_keeps_epoch_ms_for_a_naive_column_against_a_non_literal() {
+    fn test_duckdb_keeps_whole_milliseconds_for_a_naive_column_against_a_non_literal() {
         for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
             let schema = schema_with_ts(DataType::Timestamp(unit, None));
             let cast = Expr::Cast(Cast::new(
@@ -2180,7 +2183,7 @@ mod tests {
             .expect("to unparse");
             assert_eq!(
                 compared,
-                "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) > TO_TIMESTAMP(EPOCH(CAST('2026-01-01 00:00:00' AS TIMESTAMP)))",
+                "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) > TO_TIMESTAMP(EPOCH(CAST('2026-01-01 00:00:00' AS TIMESTAMP)))",
                 "{unit:?}"
             );
         }
@@ -2243,7 +2246,7 @@ mod tests {
                 .expect("to unparse");
 
             assert_eq!(
-                sql, "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000)",
+                sql, "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000)",
                 "a {date:?} column must still be normalized"
             );
         }
@@ -2281,7 +2284,7 @@ mod tests {
             true,
         )]);
         let normalized =
-            "TO_TIMESTAMP(EPOCH_MS(\"ts\") / 1000) < make_timestamptz(1767225600000000)";
+            "make_timestamptz((epoch_us(\"ts\") // 1000) * 1000) < make_timestamptz(1767225600000000)";
 
         assert_eq!(
             to_sql_with_engine(&expr, Some(Engine::DuckDB)).expect("to unparse"),

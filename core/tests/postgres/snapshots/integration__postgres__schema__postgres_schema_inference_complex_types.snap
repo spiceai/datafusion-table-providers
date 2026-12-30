@@ -151,20 +151,7 @@ Schema {
         },
         Field {
             name: "int_range_col",
-            data_type: Struct(
-                [
-                    Field {
-                        name: "lower",
-                        data_type: Int32,
-                        nullable: true,
-                    },
-                    Field {
-                        name: "upper",
-                        data_type: Int32,
-                        nullable: true,
-                    },
-                ],
-            ),
+            data_type: Utf8,
             nullable: true,
         },
         Field {

@@ -33,9 +33,13 @@ mod common;
 mod complex_destination;
 mod connection_slots;
 mod connection_string;
+mod numeric_arrays;
 mod numeric_destination;
 mod schema;
+mod text_types;
 mod timestamps;
+#[cfg(feature = "postgres-federation")]
+mod wide_decimals;
 #[cfg(feature = "postgres-federation")]
 mod zoned_timestamps;
 
