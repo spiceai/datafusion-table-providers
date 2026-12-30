@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray};
-use arrow::datatypes::Decimal128Type;
+use arrow::datatypes::{DataType, Decimal128Type, Field, Schema};
 use datafusion::execution::context::SessionContext;
 use datafusion_table_providers::{
     postgres::DynPostgresConnectionPool,
     sql::{
+        arrow_sql_gen::postgres::rows_to_arrow,
         db_connection_pool::postgrespool::PostgresConnectionPool,
         sql_provider_datafusion::{expr::Engine, SqlTable},
     },
@@ -115,6 +116,29 @@ async fn check_numeric_arrays(pool: PostgresConnectionPool) {
             .collect();
         assert_eq!(actual, expected, "{element}[]");
     }
+
+    // PostgreSQL names both columns `array_agg`, and the plan has a field of that name for one.
+    let item = |scale| Arc::new(Field::new("item", DataType::Decimal128(38, scale), true));
+    let plan = Schema::new(vec![
+        Field::new("array_agg(t.a)", DataType::List(item(0)), true),
+        Field::new("array_agg", DataType::List(item(2)), true),
+    ]);
+    let rows = conn
+        .conn
+        .query(
+            "SELECT array_agg(a), array_agg(b) FROM (VALUES (1e18::numeric, 1.25::numeric)) t(a, b)",
+            &[],
+        )
+        .await
+        .expect("aggregates");
+    let batch = rows_to_arrow(&rows, &Some(Arc::new(plan))).expect("read into the plan's types");
+    let element = |column: usize| {
+        let lists = batch.column(column).as_list::<i32>();
+        let values = lists.value(0);
+        values.as_primitive::<Decimal128Type>().value_as_string(0)
+    };
+    assert_eq!(element(0), "1000000000000000000");
+    assert_eq!(element(1), "1.25");
 
     for (index, (array, reason)) in REFUSED.iter().enumerate() {
         let table = format!("refused_{index}");

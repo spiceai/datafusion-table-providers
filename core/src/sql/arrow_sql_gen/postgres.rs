@@ -367,11 +367,8 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     )),
                 }
             } else if *column_type == Type::NUMERIC_ARRAY {
-                let (precision, scale) = projected_schema
-                    .as_ref()
-                    .and_then(|schema| {
-                        get_decimal_array_column_precision_and_scale(column_name, schema)
-                    })
+                let (precision, scale) = projected_field
+                    .and_then(|field| decimal_array_precision_and_scale(field.data_type()))
                     .unwrap_or((NUMERIC_UNDECLARED_PRECISION, NUMERIC_UNDECLARED_SCALE));
                 Some(DataType::List(Arc::new(Field::new(
                     "item",
@@ -1463,7 +1460,7 @@ impl<'a> FromSql<'a> for GeometryFromSql<'a> {
     }
 }
 
-/// The projected field a `NUMERIC` result column is read into.
+/// The projected field a `NUMERIC` or `NUMERIC[]` result column is read into.
 ///
 /// By position when the projection has exactly one field per result column,
 /// and by name otherwise. Every caller derives the statement and the schema
@@ -1927,18 +1924,12 @@ fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128
     Ok(if negative { -coefficient } else { coefficient })
 }
 
-fn get_decimal_array_column_precision_and_scale(
-    column_name: &str,
-    projected_schema: &SchemaRef,
-) -> Option<(u8, i8)> {
-    let field = projected_schema.field_with_name(column_name).ok()?;
-    match field.data_type() {
-        DataType::List(inner_field) | DataType::LargeList(inner_field) => {
-            match inner_field.data_type() {
-                DataType::Decimal128(precision, scale) => Some((*precision, *scale)),
-                _ => None,
-            }
-        }
+fn decimal_array_precision_and_scale(data_type: &DataType) -> Option<(u8, i8)> {
+    match data_type {
+        DataType::List(item) | DataType::LargeList(item) => match item.data_type() {
+            DataType::Decimal128(precision, scale) => Some((*precision, *scale)),
+            _ => None,
+        },
         _ => None,
     }
 }
