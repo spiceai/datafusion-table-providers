@@ -8,13 +8,15 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::sql::sqlparser::ast::{self, VisitMut};
 use datafusion::sql::unparser::dialect::Dialect;
 use datafusion_federation::sql::{
-    ast_analyzer::AstAnalyzer, RemoteTableRef, SQLExecutor, SQLFederationProvider, SQLTableSource,
+    ast_analyzer::AstAnalyzer, LogicalOptimizer, RemoteTableRef, SQLExecutor,
+    SQLFederationProvider, SQLTableSource,
 };
 use datafusion_federation::{FederatedTableProviderAdaptor, FederatedTableSource};
 use futures::TryStreamExt;
 use snafu::ResultExt;
 use std::sync::Arc;
 
+use super::mysql_average::average_integers_as_doubles;
 use super::mysql_window::MySQLWindowVisitor;
 use super::sql_table::MySQLTable;
 use datafusion::{
@@ -77,6 +79,10 @@ impl SQLExecutor for MySQLTable {
 
     fn dialect(&self) -> Arc<dyn Dialect> {
         self.base_table.dialect()
+    }
+
+    fn logical_optimizer(&self) -> Option<LogicalOptimizer> {
+        Some(Box::new(average_integers_as_doubles))
     }
 
     fn ast_analyzer(&self) -> Option<AstAnalyzer> {

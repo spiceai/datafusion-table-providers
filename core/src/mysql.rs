@@ -51,6 +51,8 @@ pub type DynMySQLConnection = dyn DbConnection<mysql_async::Conn, &'static (dyn 
 
 #[cfg(feature = "mysql-federation")]
 pub mod federation;
+#[cfg(feature = "mysql-federation")]
+pub(crate) mod mysql_average;
 pub(crate) mod mysql_window;
 pub mod sql_table;
 pub mod write;
