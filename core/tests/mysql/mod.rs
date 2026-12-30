@@ -506,7 +506,7 @@ async fn test_mysql_functions_over_text(port: usize) {
     let expected: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from(vec![Some("SAY HI"), Some(""), None])),
         Arc::new(StringArray::from(vec![Some("hi"), Some(""), None])),
-        Arc::new(LargeStringArray::from(vec![Some("abab"), Some(""), None])),
+        Arc::new(StringArray::from(vec![Some("abab"), Some(""), None])),
         Arc::new(BinaryArray::from(vec![
             Some(&[0xFF, 0, 0xFF, 0][..]),
             Some(&[][..]),
