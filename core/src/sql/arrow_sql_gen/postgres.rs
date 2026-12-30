@@ -1033,6 +1033,14 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         i
                     );
                 }
+                Type::TS_VECTOR_ARRAY | Type::TSQUERY_ARRAY => handle_primitive_array_type!(
+                    postgres_type.clone(),
+                    builder,
+                    row,
+                    i,
+                    ListBuilder<LargeStringBuilder>,
+                    PgText
+                ),
                 _ if text::is_text_array(postgres_type) => handle_primitive_array_type!(
                     postgres_type.clone(),
                     builder,
@@ -1380,6 +1388,9 @@ fn map_column_type_to_data_type(column_type: &Type, field_name: &str) -> Result<
         // to the decoded type via `projected_json_complex_field`.
         _ if column_type.name() == "super" => Ok(Some(DataType::Utf8)),
         Type::TS_VECTOR | Type::TSQUERY => Ok(Some(DataType::LargeUtf8)),
+        Type::TS_VECTOR_ARRAY | Type::TSQUERY_ARRAY => Ok(Some(DataType::List(Arc::new(
+            Field::new("item", DataType::LargeUtf8, true),
+        )))),
         _ if text::is_rendered_type(column_type) => Ok(Some(DataType::Utf8)),
         _ if text::is_text_array(column_type) => Ok(Some(DataType::List(Arc::new(Field::new(
             "item",

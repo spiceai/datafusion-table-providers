@@ -3,7 +3,8 @@
 //!
 //! The text is that of the type's output function, which `psql` shows, `format('%s', v)`
 //! returns, and logical replication sends. `v::text` differs for `inet` only: it adds the
-//! netmask to a host address. Dates and times are in the ISO `DateStyle`.
+//! netmask to a host address. A server's settings for output do not apply: dates and times are
+//! in the ISO `DateStyle`, and a float has all its digits whatever `extra_float_digits` is.
 
 use std::fmt::Write;
 use std::net::Ipv4Addr;
@@ -91,8 +92,7 @@ fn is_range_element(ty: &Type) -> bool {
 
 /// Whether `ty` is an array whose elements are read as text.
 pub(super) fn is_text_array(ty: &Type) -> bool {
-    matches!(ty.kind(), Kind::Array(element)
-        if PgText::accepts(element) && !matches!(*element, Type::TS_VECTOR | Type::TSQUERY))
+    matches!(ty.kind(), Kind::Array(element) if PgText::accepts(element))
 }
 
 /// Reads big-endian values off the front of a wire value.
@@ -238,14 +238,7 @@ fn render(ty: &Type, raw: &mut Reader) -> Result<String> {
             Ok(text)
         }
         Type::TS_VECTOR => ts_vector(raw),
-        Type::TSQUERY => {
-            if raw.i32()? == 0 {
-                return Ok(String::new());
-            }
-            let mut text = String::new();
-            ts_query(&mut text, None, false, 0, raw)?;
-            Ok(text)
-        }
+        Type::TSQUERY => ts_query(raw),
         _ => Err(format!("{ty} has no text form here").into()),
     }
 }
@@ -556,83 +549,122 @@ fn ts_vector(raw: &mut Reader) -> Result<String> {
     Ok(text)
 }
 
-/// `tsqueryout`, for the operator or operand at the front of `raw`. An operator is followed by
-/// its right operand, then its left one. `parent` is the priority of the operator around it.
-fn ts_query(
-    text: &mut String,
-    parent: Option<u8>,
-    is_right_of_phrase: bool,
-    depth: usize,
-    raw: &mut Reader,
-) -> Result<()> {
-    const OPERAND: u8 = 1;
-    const OPERATOR: u8 = 2;
-    const NOT: u8 = 1;
-    const AND: u8 = 2;
-    const OR: u8 = 3;
-    const PHRASE: u8 = 4;
-    /// The server refuses to write a query that nests deeper than its stack holds.
-    const MAX_DEPTH: usize = 1_000;
-
-    if depth > MAX_DEPTH {
-        return Err(format!("a tsquery nested more than {MAX_DEPTH} deep").into());
+/// `tsqueryout`. The items arrive with each operator before its right operand, and that before
+/// its left one, so in reverse every operand is written before its operator needs it.
+fn ts_query(raw: &mut Reader) -> Result<String> {
+    enum Item {
+        Operand(String),
+        Not,
+        Binary {
+            priority: u8,
+            symbol: String,
+            is_phrase: bool,
+        },
     }
-    match raw.u8()? {
-        OPERAND => {
-            let weights = raw.u8()?;
-            let is_prefix = raw.u8()? != 0;
-            push_lexeme(text, raw.c_str()?);
-            if weights != 0 || is_prefix {
-                text.push(':');
+    struct Written {
+        text: String,
+        priority: u8,
+        is_phrase: bool,
+    }
+    impl Written {
+        fn within(self, priority: u8, is_right_of_phrase: bool) -> String {
+            if self.priority < priority || (self.is_phrase && is_right_of_phrase) {
+                format!("( {} )", self.text)
+            } else {
+                self.text
             }
-            if is_prefix {
-                text.push('*');
-            }
-            for (bit, weight) in [(8, 'A'), (4, 'B'), (2, 'C'), (1, 'D')] {
-                if weights & bit != 0 {
-                    text.push(weight);
+        }
+    }
+    const NOT_PRIORITY: u8 = 4;
+    const OPERAND_PRIORITY: u8 = 5;
+
+    let count = raw.i32()?;
+    let items = (0..count)
+        .map(|_| {
+            Ok(match raw.u8()? {
+                1 => Item::Operand(ts_query_operand(raw)?),
+                2 => {
+                    let (priority, symbol, is_phrase) = match raw.u8()? {
+                        1 => return Ok(Item::Not),
+                        2 => (2, " & ".to_string(), false),
+                        3 => (1, " | ".to_string(), false),
+                        4 => match raw.u16()? {
+                            1 => (3, " <-> ".to_string(), true),
+                            distance => (3, format!(" <{distance}> "), true),
+                        },
+                        other => return Err(format!("a tsquery operator of kind {other}").into()),
+                    };
+                    Item::Binary {
+                        priority,
+                        symbol,
+                        is_phrase,
+                    }
+                }
+                other => return Err(format!("a tsquery item of kind {other}").into()),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut written: Vec<Written> = Vec::new();
+    for item in items.into_iter().rev() {
+        let mut operand = || {
+            written
+                .pop()
+                .ok_or("a tsquery operator without its operand")
+        };
+        let next = match item {
+            Item::Operand(text) => Written {
+                text,
+                priority: OPERAND_PRIORITY,
+                is_phrase: false,
+            },
+            Item::Not => Written {
+                text: format!("!{}", operand()?.within(NOT_PRIORITY, false)),
+                priority: NOT_PRIORITY,
+                is_phrase: false,
+            },
+            Item::Binary {
+                priority,
+                symbol,
+                is_phrase,
+            } => {
+                let right = operand()?.within(priority, is_phrase);
+                let mut text = operand()?.within(priority, false);
+                text.push_str(&symbol);
+                text.push_str(&right);
+                Written {
+                    text,
+                    priority,
+                    is_phrase,
                 }
             }
-            return Ok(());
-        }
-        OPERATOR => {}
-        other => return Err(format!("a tsquery item of kind {other}").into()),
+        };
+        written.push(next);
     }
-
-    let operator = raw.u8()?;
-    let (priority, symbol) = match operator {
-        NOT => (4, "!".to_string()),
-        AND => (2, " & ".to_string()),
-        OR => (1, " | ".to_string()),
-        PHRASE => match raw.u16()? {
-            1 => (3, " <-> ".to_string()),
-            distance => (3, format!(" <{distance}> ")),
-        },
-        other => return Err(format!("a tsquery operator of kind {other}").into()),
-    };
-    let in_parentheses = parent.is_some_and(|parent| priority < parent)
-        || (operator == PHRASE && is_right_of_phrase);
-    if in_parentheses {
-        text.push_str("( ");
-    }
-    if operator == NOT {
-        text.push_str(&symbol);
-        ts_query(text, Some(priority), false, depth + 1, raw)?;
+    let query = written.pop().map(|query| query.text).unwrap_or_default();
+    if written.is_empty() {
+        Ok(query)
     } else {
-        let mut right = String::new();
-        ts_query(
-            &mut right,
-            Some(priority),
-            operator == PHRASE,
-            depth + 1,
-            raw,
-        )?;
-        ts_query(text, Some(priority), false, depth + 1, raw)?;
-        text.push_str(&symbol);
-        text.push_str(&right);
+        Err("a tsquery operand without its operator".into())
     }
-    if in_parentheses {
-        text.push_str(" )");
+}
+
+/// A word, whether it is a prefix, and the weights it is limited to.
+fn ts_query_operand(raw: &mut Reader) -> Result<String> {
+    let weights = raw.u8()?;
+    let is_prefix = raw.u8()? != 0;
+    let mut text = String::new();
+    push_lexeme(&mut text, raw.c_str()?);
+    if weights != 0 || is_prefix {
+        text.push(':');
     }
-    Ok(())
+    if is_prefix {
+        text.push('*');
+    }
+    for (bit, weight) in [(8, 'A'), (4, 'B'), (2, 'C'), (1, 'D')] {
+        if weights & bit != 0 {
+            text.push(weight);
+        }
+    }
+    Ok(text)
 }

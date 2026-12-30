@@ -47,7 +47,11 @@ pub(crate) fn pg_data_type_to_arrow_type(
     context: &ParseContext,
     variant: Option<PostgresVariant>,
 ) -> Result<DataType, ArrowError> {
-    let base_type = pg_type.split('(').next().unwrap_or(pg_type).trim();
+    let base_type = match pg_type.split('(').next().unwrap_or(pg_type).trim() {
+        // The precision comes before the rest of the name: `time(3) with time zone`.
+        "time" if pg_type.ends_with("with time zone") => "time with time zone",
+        base_type => base_type,
+    };
 
     match base_type {
         "smallint" => Ok(DataType::Int16),

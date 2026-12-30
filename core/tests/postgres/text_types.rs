@@ -77,6 +77,8 @@ const TEXT_TYPES: &[(&str, &[&str])] = &[
             "12:30:00.5+05:45",
         ],
     ),
+    ("timetz(3)", &["10:00:00.1234+02"]),
+    ("time(0) with time zone", &["10:00:00.6-05"]),
     ("xml", &["<a>1</a>", "<?xml version=\"1.0\"?><a>é</a>"]),
     ("citext", &["Spice", ""]),
     (
@@ -299,18 +301,31 @@ async fn check_text_types(db: &Database) {
             .unwrap_or_else(|e| panic!("{pg_type}: {e}"));
         assert_eq!(texts(&actual), expected, "{pg_type}");
 
-        if !pg_type.starts_with("ts") || pg_type.contains("range") {
-            let actual = db
-                .read(&format!("{table}_array"))
-                .await
-                .unwrap_or_else(|e| panic!("{pg_type}[]: {e}"));
-            assert_eq!(
-                json_values(&actual),
-                [json!(expected), Value::Null, json!([])],
-                "{pg_type}[]"
-            );
-        }
+        let actual = db
+            .read(&format!("{table}_array"))
+            .await
+            .unwrap_or_else(|e| panic!("{pg_type}[]: {e}"));
+        assert_eq!(
+            json_values(&actual),
+            [json!(expected), Value::Null, json!([])],
+            "{pg_type}[]"
+        );
     }
+
+    // A query of many words nests as deep as it has operators. One this long fits no table.
+    db.execute(
+        "CREATE VIEW long_query AS \
+         SELECT 1 AS id, string_agg('w' || n || CASE n % 7 WHEN 0 THEN ':*' ELSE '' END, ' & ')::tsquery AS v \
+         FROM generate_series(1, 5000) n \
+         UNION ALL SELECT 2, (string_agg('w' || n, ' & (!') || repeat(')', 1999))::tsquery \
+         FROM generate_series(1, 2000) n;",
+    )
+    .await;
+    let expected = db
+        .texts("SELECT format('%s', v) FROM long_query ORDER BY id")
+        .await;
+    let actual = db.read("long_query").await.expect("a long query");
+    assert!(texts(&actual) == expected, "a long query");
 
     for (index, (pg_type, value)) in RANDOM_VALUES.iter().enumerate() {
         let table = format!("random_{index}");
@@ -346,7 +361,13 @@ async fn check_nested_nulls_and_domains(db: &Database) {
          CREATE DOMAIN sale_price AS price CHECK (VALUE < 100); \
          CREATE DOMAIN tags AS text[]; \
          CREATE DOMAIN feeling AS mood; \
-         CREATE DOMAIN pair_domain AS pair;",
+         CREATE DOMAIN pair_domain AS pair; \
+         CREATE DOMAIN zoned AS timetz(3); \
+         CREATE SCHEMA other; \
+         CREATE TYPE other.pair AS (b boolean, c text); \
+         CREATE TYPE other.only_there AS (b boolean, c text); \
+         CREATE DOMAIN other_pair AS other.pair; \
+         CREATE DOMAIN other_only AS other.only_there;",
     )
     .await;
 
@@ -379,6 +400,19 @@ async fn check_nested_nulls_and_domains(db: &Database) {
             "ROW(1, 'a', '10.0.0.1')::pair",
             "ROW(2, NULL, NULL)::pair",
         ),
+        ("zoned", "'10:00:00.1234+02'", "'00:00:00+00'"),
+        // Another schema's type, with and without one of the same name here.
+        (
+            "other_pair",
+            "ROW(true, 'c')::other.pair",
+            "ROW(NULL, 'd')::other.pair",
+        ),
+        (
+            "other_only",
+            "ROW(true, 'c')::other.only_there",
+            "ROW(NULL, 'd')::other.only_there",
+        ),
+        ("other.pair", "ROW(true, 'c')", "ROW(NULL, 'd')"),
     ];
     for (index, (pg_type, first, last)) in cases.iter().enumerate() {
         let table = format!("nested_{index}");

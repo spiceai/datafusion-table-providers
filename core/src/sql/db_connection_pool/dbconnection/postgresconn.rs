@@ -57,42 +57,6 @@ SELECT d.domain, t.typbasetype, t.typtypmod
 FROM domain_base d
 JOIN pg_type t ON t.oid = d.base
 WHERE t.typtype = 'd'
-),
-custom_type_details AS (
-SELECT
-t.typname,
-t.typtype,
-CASE
-    WHEN t.typtype = 'e' THEN
-        jsonb_build_object(
-            'type', 'enum',
-            'values', (
-                SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder)
-                FROM pg_enum e
-                WHERE e.enumtypid = t.oid
-            )
-        )
-    WHEN t.typtype = 'c' THEN
-        jsonb_build_object(
-            'type', 'composite',
-            'attributes', (
-                SELECT jsonb_agg(
-                    jsonb_build_object(
-                        'name', a2.attname,
-                        'type', pg_catalog.format_type(a2.atttypid, a2.atttypmod)
-                    )
-                    ORDER BY a2.attnum
-                )
-                FROM pg_attribute a2
-                WHERE a2.attrelid = t.typrelid
-                AND a2.attnum > 0
-                AND NOT a2.attisdropped
-            )
-        )
-END as type_details
-FROM pg_type t
-JOIN pg_namespace n ON t.typnamespace = n.oid
-WHERE n.nspname = $1
 )
 SELECT
     cls.relname AS table_name,
@@ -146,7 +110,32 @@ SELECT
             AND et.typtype = 'c'
         )
         )
-    ELSE custom.type_details
+    WHEN t.typtype = 'e' THEN
+        jsonb_build_object(
+            'type', 'enum',
+            'values', (
+                SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder)
+                FROM pg_enum e
+                WHERE e.enumtypid = t.oid
+            )
+        )
+    WHEN t.typtype = 'c' THEN
+        jsonb_build_object(
+            'type', 'composite',
+            'attributes', (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'name', a2.attname,
+                        'type', pg_catalog.format_type(a2.atttypid, a2.atttypmod)
+                    )
+                    ORDER BY a2.attnum
+                )
+                FROM pg_attribute a2
+                WHERE a2.attrelid = t.typrelid
+                AND a2.attnum > 0
+                AND NOT a2.attisdropped
+            )
+        )
     END AS type_details
 FROM pg_class cls
 JOIN pg_namespace ns ON cls.relnamespace = ns.oid
@@ -157,7 +146,6 @@ LEFT JOIN (
     JOIN pg_type bt ON bt.oid = d.base AND bt.typtype <> 'd'
 ) base ON base.domain = a.atttypid
 LEFT JOIN pg_type t ON t.oid = COALESCE(base.base, a.atttypid)
-LEFT JOIN custom_type_details custom ON custom.typname = t.typname
 WHERE ns.nspname = $1
     -- Named rather than optional: a caller resolving many relations at once
     -- lists exactly the ones it will use, so the query never describes a
