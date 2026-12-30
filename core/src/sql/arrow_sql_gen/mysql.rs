@@ -836,12 +836,6 @@ fn to_decimal_256(decimal: &BigDecimal) -> i256 {
     i256::from_le_bytes(array)
 }
 
-/// Determines whether a MySQL column should be treated as binary.
-///
-/// When a projected_schema is provided, prefer its type over the wire protocol
-/// BINARY_FLAG. MySQL sets BINARY_FLAG for columns with binary collation
-/// (e.g. utf8mb4_bin) even though the column is logically a string type.
-/// This causes a mismatch between the schema (Utf8) and the data (Binary).
 /// MySQL sends every `TEXT` and `BLOB` column as `MYSQL_TYPE_BLOB`, whatever its size, but gives
 /// the result of a function over one the type of its size: `UPPER(text_col)` is a
 /// `MYSQL_TYPE_MEDIUM_BLOB` and `REPEAT(s, 2)` a `MYSQL_TYPE_LONG_BLOB`.
@@ -854,6 +848,12 @@ fn wire_blob_type(column_type: ColumnType) -> ColumnType {
     }
 }
 
+/// Determines whether a MySQL column should be treated as binary.
+///
+/// When a projected_schema is provided, prefer its type over the wire protocol
+/// BINARY_FLAG. MySQL sets BINARY_FLAG for columns with binary collation
+/// (e.g. utf8mb4_bin) even though the column is logically a string type.
+/// This causes a mismatch between the schema (Utf8) and the data (Binary).
 fn is_column_binary(column: &Column, projected_schema: &Option<SchemaRef>) -> bool {
     if !column.flags().contains(ColumnFlags::BINARY_FLAG) {
         return false;
