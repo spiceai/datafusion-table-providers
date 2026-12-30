@@ -2566,8 +2566,8 @@ pub(crate) mod tests {
             insta::with_settings!({
                 filters => vec![
                     (r"Total Time: \d+\.\d+s", "Total Time: replaced"),
-                    (r"\(?\d+\.\d+s\)?", "0.00s"),
-                    (r"(│\s+memory\.main\s+│\n)?│\.?__data_test_table_\d+│\n│\s+\d+\s+│", "│__data_test_table_redacted│\n│     redacted     │"),
+                    (r"(\d+ rows?) +\d+(\.\d+)?(ns|µs|ms|s) │", "$1 [time] │"),
+                    (r"__data_test_table_\d+", "__data_test_table_redacted"),
                 ],
             }, {
                 insta::assert_snapshot!(format!("explain_analyze_{idx}"), explain_result);
@@ -2702,8 +2702,8 @@ pub(crate) mod tests {
             insta::with_settings!({
                 filters => vec![
                     (r"Total Time: \d+\.\d+s", "Total Time: replaced"),
-                    (r"\(?\d+\.\d+s\)?", "0.00s"),
-                    (r"(│\s+memory\.main\s+│\n)?│\.?__data_test_table_\d+│\n│\s+\d+\s+│", "│__data_test_table_redacted│\n│     redacted     │"),
+                    (r"(\d+ rows?) +\d+(\.\d+)?(ns|µs|ms|s) │", "$1 [time] │"),
+                    (r"__data_test_table_\d+", "__data_test_table_redacted"),
                 ],
             }, {
                 insta::assert_snapshot!(format!("explain_analyze_multiple_indexes_{idx}"), explain_result);
@@ -2812,8 +2812,8 @@ pub(crate) mod tests {
             insta::with_settings!({
                 filters => vec![
                     (r"Total Time: \d+\.\d+s", "Total Time: replaced"),
-                    (r"\(?\d+\.\d+s\)?", "0.00s"),
-                    (r"(│\s+memory\.main\s+│\n)?│\.?__data_test_table_\d+│\n│\s+\d+\s+│", "│__data_test_table_redacted│\n│     redacted     │"),
+                    (r"(\d+ rows?) +\d+(\.\d+)?(ns|µs|ms|s) │", "$1 [time] │"),
+                    (r"__data_test_table_\d+", "__data_test_table_redacted"),
                 ],
             }, {
                 insta::assert_snapshot!(format!("explain_analyze_primary_key_and_index_{idx}"), explain_result);
