@@ -139,7 +139,7 @@ pub fn rows_to_arrow(
         let row = &rows[0];
         for (column_index, column) in row.columns().iter().enumerate() {
             let column_name = column.name_str();
-            let column_type = column.column_type();
+            let column_type = wire_blob_type(column.column_type());
             let projected_field = projected_schema.as_ref().and_then(|schema| {
                 if schema.fields().len() == row.columns().len() {
                     schema.fields().get(column_index).map(Arc::as_ref)
@@ -842,6 +842,18 @@ fn to_decimal_256(decimal: &BigDecimal) -> i256 {
 /// BINARY_FLAG. MySQL sets BINARY_FLAG for columns with binary collation
 /// (e.g. utf8mb4_bin) even though the column is logically a string type.
 /// This causes a mismatch between the schema (Utf8) and the data (Binary).
+/// MySQL sends every `TEXT` and `BLOB` column as `MYSQL_TYPE_BLOB`, whatever its size, but gives
+/// the result of a function over one the type of its size: `UPPER(text_col)` is a
+/// `MYSQL_TYPE_MEDIUM_BLOB` and `REPEAT(s, 2)` a `MYSQL_TYPE_LONG_BLOB`.
+fn wire_blob_type(column_type: ColumnType) -> ColumnType {
+    match column_type {
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB => ColumnType::MYSQL_TYPE_BLOB,
+        _ => column_type,
+    }
+}
+
 fn is_column_binary(column: &Column, projected_schema: &Option<SchemaRef>) -> bool {
     if !column.flags().contains(ColumnFlags::BINARY_FLAG) {
         return false;
