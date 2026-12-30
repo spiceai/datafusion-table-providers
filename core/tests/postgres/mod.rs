@@ -37,6 +37,8 @@ mod schema;
 mod text_types;
 mod timestamps;
 #[cfg(feature = "postgres-federation")]
+mod wide_decimals;
+#[cfg(feature = "postgres-federation")]
 mod zoned_timestamps;
 
 async fn arrow_postgres_round_trip(
