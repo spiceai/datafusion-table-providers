@@ -117,28 +117,58 @@ async fn check_numeric_arrays(pool: PostgresConnectionPool) {
         assert_eq!(actual, expected, "{element}[]");
     }
 
-    // PostgreSQL names both columns `array_agg`, and the plan has a field of that name for one.
-    let item = |scale| Arc::new(Field::new("item", DataType::Decimal128(38, scale), true));
-    let plan = Schema::new(vec![
-        Field::new("array_agg(t.a)", DataType::List(item(0)), true),
-        Field::new("array_agg", DataType::List(item(2)), true),
-    ]);
+    // A plan's own types and names: PostgreSQL calls each of these columns `array_agg`.
+    let columns = [
+        (
+            "array_agg(t.a)",
+            DataType::Decimal128(38, 0),
+            "a",
+            "1000000000000000000",
+        ),
+        ("array_agg", DataType::Decimal128(38, 2), "b", "1.25"),
+        (
+            "array_agg(t.b)",
+            DataType::Decimal128(38, 21),
+            "round(1e-21::numeric, 21)",
+            "0.000000000000000000001",
+        ),
+        (
+            "array_agg(sum)",
+            DataType::Int64,
+            "a",
+            "1000000000000000000",
+        ),
+        ("array_agg(avg)", DataType::Float64, "b", "1.25"),
+    ];
+    let plan = Schema::new(
+        columns
+            .iter()
+            .map(|(name, element, ..)| {
+                let item = Arc::new(Field::new("item", element.clone(), true));
+                Field::new(*name, DataType::List(item), true)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let select = columns
+        .iter()
+        .map(|(_, _, sql, _)| format!("array_agg({sql})"))
+        .collect::<Vec<_>>()
+        .join(",");
     let rows = conn
         .conn
         .query(
-            "SELECT array_agg(a), array_agg(b) FROM (VALUES (1e18::numeric, 1.25::numeric)) t(a, b)",
+            &format!("SELECT {select} FROM (VALUES (1e18::numeric, 1.25::numeric)) t(a, b)"),
             &[],
         )
         .await
         .expect("aggregates");
     let batch = rows_to_arrow(&rows, &Some(Arc::new(plan))).expect("read into the plan's types");
-    let element = |column: usize| {
-        let lists = batch.column(column).as_list::<i32>();
-        let values = lists.value(0);
-        values.as_primitive::<Decimal128Type>().value_as_string(0)
-    };
-    assert_eq!(element(0), "1000000000000000000");
-    assert_eq!(element(1), "1.25");
+    for (index, (name, element, _, expected)) in columns.iter().enumerate() {
+        let values = batch.column(index).as_list::<i32>().value(0);
+        assert_eq!(values.data_type(), element, "{name}");
+        let text = arrow::util::display::array_value_to_string(&values, 0).expect("text");
+        assert_eq!(&text, expected, "{name}");
+    }
 
     for (index, (array, reason)) in REFUSED.iter().enumerate() {
         let table = format!("refused_{index}");

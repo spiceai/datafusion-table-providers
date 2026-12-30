@@ -367,14 +367,13 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     )),
                 }
             } else if *column_type == Type::NUMERIC_ARRAY {
-                let (precision, scale) = projected_field
-                    .and_then(|field| decimal_array_precision_and_scale(field.data_type()))
-                    .unwrap_or((NUMERIC_UNDECLARED_PRECISION, NUMERIC_UNDECLARED_SCALE));
-                Some(DataType::List(Arc::new(Field::new(
-                    "item",
-                    DataType::Decimal128(precision, scale),
-                    true,
-                ))))
+                let element = projected_field
+                    .and_then(|field| numeric_array_element(field.data_type()))
+                    .unwrap_or(DataType::Decimal128(
+                        NUMERIC_UNDECLARED_PRECISION,
+                        NUMERIC_UNDECLARED_SCALE,
+                    ));
+                Some(DataType::List(Arc::new(Field::new("item", element, true))))
             } else {
                 map_column_type_to_data_type(column_type, column_name)?
             };
@@ -614,7 +613,15 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     let Some(field) = arrow_field.as_ref() else {
                         return NoArrowFieldForIndexSnafu { index: i }.fail();
                     };
-                    append_numeric_to_destination(builder, i, field, v)?;
+                    let Some(builder) = builder else {
+                        return NoBuilderForIndexSnafu { index: i }.fail();
+                    };
+                    append_numeric_to_destination(
+                        builder.as_mut(),
+                        field.name(),
+                        field.data_type(),
+                        v,
+                    )?;
                 }
                 Type::NUMERIC_ARRAY => {
                     let v: Option<Vec<Option<NumericText>>> =
@@ -1697,23 +1704,20 @@ impl std::fmt::Display for NumericText {
 /// Appends a `NUMERIC` value to the builder of a `Float64`, `Float32` or
 /// `Int64` destination field.
 fn append_numeric_to_destination(
-    builder: &mut Option<Box<dyn ArrayBuilder>>,
-    index: usize,
-    field: &Field,
+    builder: &mut dyn ArrayBuilder,
+    column: &str,
+    destination: &DataType,
     value: Option<NumericText>,
 ) -> Result<()> {
-    let Some(builder) = builder else {
-        return NoBuilderForIndexSnafu { index }.fail();
-    };
     let not_representable = |value: &NumericText| {
         NumericNotRepresentableSnafu {
-            column: field.name().clone(),
+            column,
             value: value.to_string(),
-            target: field.data_type().clone(),
+            target: destination.clone(),
         }
         .build()
     };
-    match field.data_type() {
+    match destination {
         DataType::Float64 => {
             let Some(builder) = builder.as_any_mut().downcast_mut::<Float64Builder>() else {
                 return FailedToDowncastBuilderSnafu {
@@ -1764,12 +1768,20 @@ fn append_numeric_to_destination(
                 .fail();
             };
             match value {
-                Some(value) => builder.append_value(decimal_coefficient(
-                    &value,
-                    field.name(),
-                    *precision,
-                    *scale,
-                )?),
+                Some(NumericText::Finite(text)) => {
+                    let coefficient = numeric_text_coefficient(&text, *precision, *scale).map_err(
+                        |NumericFit::PrecisionTooNarrow| {
+                            NumericValueTooLargeSnafu {
+                                column,
+                                column_precision: *precision,
+                                column_scale: *scale,
+                            }
+                            .build()
+                        },
+                    )?;
+                    builder.append_value(coefficient);
+                }
+                Some(value) => return Err(not_representable(&value)),
                 None => builder.append_null(),
             }
         }
@@ -1783,66 +1795,47 @@ fn append_numeric_to_destination(
     Ok(())
 }
 
-/// Appends a `NUMERIC[]` value to the builder of a list of `Decimal128`.
+/// Appends a `NUMERIC[]` value to the builder of a list, each element as a scalar `NUMERIC`.
 fn append_numeric_array(
     builder: &mut dyn ArrayBuilder,
     field: &Field,
     value: Option<Vec<Option<NumericText>>>,
 ) -> Result<()> {
-    let downcast_error = || {
-        FailedToDowncastBuilderSnafu {
+    fn append<B: ArrayBuilder>(
+        builder: &mut dyn ArrayBuilder,
+        column: &str,
+        element: &DataType,
+        value: Option<Vec<Option<NumericText>>>,
+    ) -> Result<()> {
+        let Some(builder) = builder.as_any_mut().downcast_mut::<ListBuilder<B>>() else {
+            return FailedToDowncastBuilderSnafu {
+                postgres_type: format!("{} of {element}", Type::NUMERIC_ARRAY),
+            }
+            .fail();
+        };
+        let is_valid = value.is_some();
+        for value in value.into_iter().flatten() {
+            append_numeric_to_destination(builder.values(), column, element, value)?;
+        }
+        builder.append(is_valid);
+        Ok(())
+    }
+
+    let column = field.name();
+    match numeric_array_element(field.data_type()) {
+        Some(element @ DataType::Float64) => {
+            append::<Float64Builder>(builder, column, &element, value)
+        }
+        Some(element @ DataType::Float32) => {
+            append::<Float32Builder>(builder, column, &element, value)
+        }
+        Some(element @ DataType::Int64) => append::<Int64Builder>(builder, column, &element, value),
+        Some(element) => append::<Decimal128Builder>(builder, column, &element, value),
+        None => FailedToDowncastBuilderSnafu {
             postgres_type: format!("{} read as {}", Type::NUMERIC_ARRAY, field.data_type()),
         }
-        .build()
-    };
-    let DataType::List(item) = field.data_type() else {
-        return Err(downcast_error());
-    };
-    let DataType::Decimal128(precision, scale) = item.data_type() else {
-        return Err(downcast_error());
-    };
-    let builder = builder
-        .as_any_mut()
-        .downcast_mut::<ListBuilder<Decimal128Builder>>()
-        .ok_or_else(downcast_error)?;
-    let Some(elements) = value else {
-        builder.append_null();
-        return Ok(());
-    };
-    for element in elements {
-        let coefficient = element
-            .map(|value| decimal_coefficient(&value, field.name(), *precision, *scale))
-            .transpose()?;
-        builder.values().append_option(coefficient);
+        .fail(),
     }
-    builder.append(true);
-    Ok(())
-}
-
-/// The `Decimal128` coefficient of `value` in the column `column`, or the error that says why the
-/// column cannot hold it.
-fn decimal_coefficient(
-    value: &NumericText,
-    column: &str,
-    precision: u8,
-    scale: i8,
-) -> Result<i128> {
-    let NumericText::Finite(text) = value else {
-        return NumericNotRepresentableSnafu {
-            column,
-            value: value.to_string(),
-            target: DataType::Decimal128(precision, scale),
-        }
-        .fail();
-    };
-    numeric_text_coefficient(text, precision, scale).map_err(|NumericFit::PrecisionTooNarrow| {
-        NumericValueTooLargeSnafu {
-            column,
-            column_precision: precision,
-            column_scale: scale,
-        }
-        .build()
-    })
 }
 
 /// The `Decimal128` coefficient of a finite `NumericText` at `precision` and
@@ -1924,14 +1917,18 @@ fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128
     Ok(if negative { -coefficient } else { coefficient })
 }
 
-fn decimal_array_precision_and_scale(data_type: &DataType) -> Option<(u8, i8)> {
-    match data_type {
-        DataType::List(item) | DataType::LargeList(item) => match item.data_type() {
-            DataType::Decimal128(precision, scale) => Some((*precision, *scale)),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The element type of a list that `append_numeric_to_destination` can append to.
+fn numeric_array_element(list: &DataType) -> Option<DataType> {
+    let (DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _)) =
+        list
+    else {
+        return None;
+    };
+    matches!(
+        item.data_type(),
+        DataType::Float64 | DataType::Float32 | DataType::Int64 | DataType::Decimal128(_, _)
+    )
+    .then(|| item.data_type().clone())
 }
 
 #[cfg(test)]
