@@ -5,45 +5,66 @@
 //! there. A statement is federated before DataFusion's type coercion, so nothing has cast the
 //! argument yet.
 //!
-//! A `DOUBLE` argument would lose what MySQL's exact average keeps: a sum past 2^53, a tie such as
-//! `ROUND(2.5)`, and the incremental evaluation of a moving window.
+//! `avg(i)` is sent as `avg(CAST(i AS DECIMAL(36,16))) * 1E0`. Averaging a `DOUBLE` instead would
+//! lose what MySQL's exact average keeps: a sum past 2^53, and the incremental evaluation of a
+//! moving window. The product makes the result the `DOUBLE` that the rest of the statement expects.
+//!
+//! Only the plan knows an argument's type, and only the SQL can hold a product where the plan has
+//! an aggregate, so the plan marks the argument and [`MySQLAverageVisitor`] rewrites the marked call.
 
-use std::sync::Arc;
+use std::ops::ControlFlow;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::DFSchema;
+use datafusion::common::{exec_err, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{cast, Expr, ExprSchemable, Extension, LogicalPlan};
+use datafusion::logical_expr::{
+    create_udf, Expr, ExprSchemable, Extension, LogicalPlan, ScalarUDF, Volatility,
+};
+use datafusion::sql::sqlparser::ast::{
+    self, BinaryOperator, CastKind, ExactNumberInfo, FunctionArg, FunctionArgExpr,
+    FunctionArguments, VisitorMut,
+};
 use datafusion_federation::FederatedPlanNode;
 
-/// Holds every `BIGINT UNSIGNED`, and gives the average 20 decimals.
-const AVERAGED_INTEGER: DataType = DataType::Decimal128(36, 16);
+const AVERAGED_INTEGER_MARKER: &str = "__mysql_averaged_integer";
 
-/// Rewrites `avg(i)` to `avg(CAST(i AS DECIMAL(36,16)))` for every integer `i` in a federated
-/// statement, and keeps the names and types of its columns.
+/// Returns `Float64`, the type DataFusion averages an integer as.
+static AVERAGED_INTEGER: LazyLock<ScalarUDF> = LazyLock::new(|| {
+    create_udf(
+        AVERAGED_INTEGER_MARKER,
+        vec![DataType::Float64],
+        DataType::Float64,
+        Volatility::Immutable,
+        Arc::new(|_| exec_err!("{AVERAGED_INTEGER_MARKER} is only written as SQL")),
+    )
+});
+
+/// Marks the argument of every `avg` of an integer in a federated statement, and keeps the names
+/// and types of its columns.
 ///
 /// # Errors
 ///
-/// Returns an error if the plan cannot be rebuilt around a rewritten expression.
-pub(crate) fn average_integers_as_decimals(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// Returns an error if the plan cannot be rebuilt around a marked expression.
+pub(crate) fn mark_averaged_integers(plan: LogicalPlan) -> Result<LogicalPlan> {
     let LogicalPlan::Extension(extension) = &plan else {
-        return rewrite_averages(plan);
+        return mark_plan(plan);
     };
     let Some(node) = extension.node.as_any().downcast_ref::<FederatedPlanNode>() else {
         return Ok(plan);
     };
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(FederatedPlanNode::new_with_query_type(
-            rewrite_averages(node.plan().clone())?,
+            mark_plan(node.plan().clone())?,
             Arc::clone(node.planner()),
             node.query_type(),
         )),
     }))
 }
 
-fn rewrite_averages(plan: LogicalPlan) -> Result<LogicalPlan> {
+fn mark_plan(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let input = match &node {
             LogicalPlan::Aggregate(aggregate) => &aggregate.input,
@@ -55,14 +76,14 @@ fn rewrite_averages(plan: LogicalPlan) -> Result<LogicalPlan> {
         node.map_expressions(|expr| {
             let name = names.save(&expr);
             Ok(expr
-                .transform_up(|expr| Ok(average_as_decimal(expr, &schema)))?
+                .transform_up(|expr| Ok(mark_average(expr, &schema)))?
                 .update_data(|expr| name.restore(expr)))
         })
     })
     .map(|plan| plan.data)
 }
 
-fn average_as_decimal(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
+fn mark_average(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
     let args = match &mut expr {
         Expr::AggregateFunction(call) if call.func.name() == "avg" => &mut call.params.args,
         Expr::WindowFunction(call) if call.fun.name() == "avg" => &mut call.params.args,
@@ -77,15 +98,83 @@ fn average_as_decimal(mut expr: Expr, schema: &DFSchema) -> Transformed<Expr> {
     {
         return Transformed::no(expr);
     }
-    *arg = cast(std::mem::take(arg), AVERAGED_INTEGER);
+    *arg = AVERAGED_INTEGER.call(vec![std::mem::take(arg)]);
     Transformed::yes(expr)
+}
+
+/// Writes each `avg` whose argument [`mark_averaged_integers`] marked.
+#[derive(Default)]
+pub(crate) struct MySQLAverageVisitor {}
+
+impl VisitorMut for MySQLAverageVisitor {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
+        let ast::Expr::Function(call) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(argument) = only_argument(call) else {
+            return ControlFlow::Continue(());
+        };
+        let ast::Expr::Function(marker) = argument else {
+            return ControlFlow::Continue(());
+        };
+        if marker.name.to_string() != AVERAGED_INTEGER_MARKER {
+            return ControlFlow::Continue(());
+        }
+        let Some(integer) = only_argument(marker) else {
+            return ControlFlow::Continue(());
+        };
+        // `DECIMAL(36,16)` holds every `BIGINT UNSIGNED`, and gives the average 20 decimals.
+        *argument = ast::Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(integer.clone()),
+            data_type: ast::DataType::Decimal(ExactNumberInfo::PrecisionAndScale(36, 16)),
+            format: None,
+        };
+        *expr = ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
+            left: Box::new(expr.clone()),
+            op: BinaryOperator::Multiply,
+            right: Box::new(ast::Expr::value(ast::Value::Number("1E0".into(), false))),
+        }));
+        ControlFlow::Continue(())
+    }
+}
+
+fn only_argument(call: &mut ast::Function) -> Option<&mut ast::Expr> {
+    let FunctionArguments::List(list) = &mut call.args else {
+        return None;
+    };
+    match list.args.as_mut_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => Some(argument),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use datafusion::prelude::SessionContext;
+    use datafusion::sql::sqlparser::ast::VisitMut;
     use datafusion::sql::unparser::{dialect::MySqlDialect, Unparser};
+
+    async fn mysql_sql(ctx: &SessionContext, query: &str) -> String {
+        let plan = ctx
+            .sql(query)
+            .await
+            .expect("query to plan")
+            .into_unoptimized_plan();
+        let schema = Arc::clone(plan.schema());
+        let marked = mark_averaged_integers(plan)
+            .and_then(LogicalPlan::recompute_schema)
+            .expect("plan to be marked");
+        assert_eq!(marked.schema(), &schema, "{query}");
+        let mut statement = Unparser::new(&MySqlDialect {})
+            .plan_to_sql(&marked)
+            .expect("plan to unparse");
+        let _ = statement.visit(&mut MySQLAverageVisitor::default());
+        statement.to_string()
+    }
 
     #[tokio::test]
     async fn only_the_average_of_an_integer_is_rewritten() {
@@ -96,49 +185,39 @@ mod tests {
             .collect()
             .await
             .expect("table to be created");
+        let average = "(avg(CAST(`t`.`i` AS DECIMAL(36,16))) * 1E0)";
         for (select, expected) in [
-            ("avg(i)", "avg(CAST(`t`.`i` AS DECIMAL(36,16)))"),
-            ("avg(u)", "avg(CAST(`t`.`u` AS DECIMAL(36,16)))"),
-            ("avg(i + 1)", "avg(CAST((`t`.`i` + 1) AS DECIMAL(36,16)))"),
+            ("avg(i)", average),
+            ("avg(u)", "(avg(CAST(`t`.`u` AS DECIMAL(36,16))) * 1E0)"),
+            (
+                "avg(i + 1)",
+                "(avg(CAST((`t`.`i` + 1) AS DECIMAL(36,16))) * 1E0)",
+            ),
             (
                 "avg(DISTINCT i)",
-                "avg(DISTINCT CAST(`t`.`i` AS DECIMAL(36,16)))",
+                "(avg(DISTINCT CAST(`t`.`i` AS DECIMAL(36,16))) * 1E0)",
             ),
             (
                 "avg(i) OVER ()",
-                "avg(CAST(`t`.`i` AS DECIMAL(36,16))) OVER",
+                "(avg(CAST(`t`.`i` AS DECIMAL(36,16))) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) * 1E0)",
             ),
+            ("avg(CAST(i AS DOUBLE))", "avg(CAST(`t`.`i` AS DOUBLE))"),
             ("avg(f)", "avg(`t`.`f`)"),
             ("avg(d)", "avg(`t`.`d`)"),
             ("sum(i)", "sum(`t`.`i`)"),
         ] {
-            let plan = ctx
-                .sql(&format!("SELECT {select} FROM t"))
-                .await
-                .expect("query to plan")
-                .into_unoptimized_plan();
-            let schema = Arc::clone(plan.schema());
-            let rewritten = average_integers_as_decimals(plan).expect("plan to be rewritten");
-            assert_eq!(rewritten.schema(), &schema, "{select}");
-            let sql = Unparser::new(&MySqlDialect {})
-                .plan_to_sql(&rewritten)
-                .expect("plan to unparse")
-                .to_string();
+            let sql = mysql_sql(&ctx, &format!("SELECT {select} FROM t")).await;
             assert!(sql.contains(expected), "{select}: {sql}");
         }
-        let subquery = ctx
-            .sql("SELECT g FROM t WHERE f > (SELECT avg(i) FROM t) GROUP BY g HAVING avg(i) > 1")
-            .await
-            .expect("query to plan")
-            .into_unoptimized_plan();
-        let sql = Unparser::new(&MySqlDialect {})
-            .plan_to_sql(&average_integers_as_decimals(subquery).expect("plan to be rewritten"))
-            .expect("plan to unparse")
-            .to_string();
-        assert_eq!(
-            sql.matches("avg(CAST(`t`.`i` AS DECIMAL(36,16)))").count(),
-            2,
-            "{sql}"
-        );
+        for (query, averages) in [
+            ("SELECT avg(i) * avg(i) * avg(i) * avg(i) FROM t", 4),
+            (
+                "SELECT g FROM t WHERE f > (SELECT avg(i) FROM t) GROUP BY g HAVING avg(i) > 1",
+                2,
+            ),
+        ] {
+            let sql = mysql_sql(&ctx, query).await;
+            assert_eq!(sql.matches(average).count(), averages, "{sql}");
+        }
     }
 }

@@ -1140,7 +1140,7 @@ async fn test_mysql_average_of_integers_keeps_its_digits() {
     )
     .expect("table to be registered");
     let batches = ctx
-        .sql("SELECT avg(i), avg(u) FROM wide")
+        .sql("SELECT avg(i), avg(u), avg(i) * avg(i) * avg(i) * avg(i) FROM wide")
         .await
         .expect("query to plan")
         .collect()
@@ -1154,6 +1154,7 @@ async fn test_mysql_average_of_integers_keeps_its_digits() {
     };
     assert_eq!(average(0), 0.25);
     assert_eq!(average(1), 18_446_744_073_709_551_615_u64 as f64);
+    assert_eq!(average(2), 0.25_f64.powi(4));
     mysql_container.remove().await.expect("container to stop");
 }
 
