@@ -145,7 +145,13 @@ async fn check_numeric_arrays(pool: PostgresConnectionPool) {
             .iter()
             .map(|(name, element, ..)| {
                 let item = Arc::new(Field::new("item", element.clone(), true));
-                Field::new(*name, DataType::List(item), true)
+                // The values are a list whichever kind of list the plan has.
+                let list = match element {
+                    DataType::Decimal128(_, 21) => DataType::ListView(item),
+                    DataType::Int64 => DataType::LargeList(item),
+                    _ => DataType::List(item),
+                };
+                Field::new(*name, list, true)
             })
             .collect::<Vec<_>>(),
     );

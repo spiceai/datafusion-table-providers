@@ -1919,8 +1919,11 @@ fn numeric_text_coefficient(text: &str, precision: u8, scale: i8) -> Result<i128
 
 /// The element type of a list that `append_numeric_to_destination` can append to.
 fn numeric_array_element(list: &DataType) -> Option<DataType> {
-    let (DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _)) =
-        list
+    let (DataType::List(item)
+    | DataType::LargeList(item)
+    | DataType::ListView(item)
+    | DataType::LargeListView(item)
+    | DataType::FixedSizeList(item, _)) = list
     else {
         return None;
     };
