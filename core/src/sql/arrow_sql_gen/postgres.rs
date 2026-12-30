@@ -22,7 +22,6 @@ use byteorder::{BigEndian, ReadBytesExt};
 use chrono::{DateTime, Timelike};
 use composite::CompositeType;
 use geo_types::geometry::Point;
-use rust_decimal::Decimal;
 use sea_query::{Alias, ColumnType, SeaRc};
 use snafu::prelude::*;
 use text::PgText;
@@ -112,9 +111,6 @@ pub enum Error {
 
     #[snafu(display("No Arrow field found for index {index}"))]
     NoArrowFieldForIndex { index: usize },
-
-    #[snafu(display("No PostgreSQL scale found for index {index}"))]
-    NoPostgresScaleForIndex { index: usize },
 
     #[snafu(display("No column name for index: {index}"))]
     NoColumnNameForIndex { index: usize },
@@ -365,7 +361,6 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
     let mut arrow_fields: Vec<Option<Field>> = Vec::new();
     let mut arrow_columns_builders: Vec<Option<Box<dyn ArrayBuilder>>> = Vec::new();
     let mut postgres_types: Vec<Type> = Vec::new();
-    let mut postgres_numeric_scales: Vec<Option<u32>> = Vec::new();
     let mut column_names: Vec<String> = Vec::new();
     let mut projected_json_complex_fields: Vec<Option<Arc<Field>>> = Vec::new();
 
@@ -384,8 +379,6 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
             let projected_json_complex_field =
                 projected_json_complex_field(projected_field, column_type);
 
-            let mut numeric_scale: Option<u32> = None;
-
             let mut data_type = if *column_type == Type::NUMERIC {
                 let destination = projected_destination_field(
                     projected_schema.as_ref(),
@@ -396,7 +389,6 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                 .map(Field::data_type);
                 match destination {
                     Some(DataType::Decimal128(precision, scale)) => {
-                        numeric_scale = Some(u32::try_from(*scale).unwrap_or_default());
                         Some(DataType::Decimal128(*precision, *scale))
                     }
                     // The plan has already committed to a type that is not a
@@ -412,31 +404,19 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         | DataType::Decimal256(_, _)),
                     ) => Some(destination.clone()),
                     // Undeclared scale: see `NUMERIC_UNDECLARED_SCALE`.
-                    _ => {
-                        numeric_scale =
-                            Some(u32::try_from(NUMERIC_UNDECLARED_SCALE).unwrap_or_default());
-                        Some(DataType::Decimal128(
-                            NUMERIC_UNDECLARED_PRECISION,
-                            NUMERIC_UNDECLARED_SCALE,
-                        ))
-                    }
+                    _ => Some(DataType::Decimal128(
+                        NUMERIC_UNDECLARED_PRECISION,
+                        NUMERIC_UNDECLARED_SCALE,
+                    )),
                 }
             } else if *column_type == Type::NUMERIC_ARRAY {
-                if let Some(schema) = projected_schema.as_ref() {
-                    match get_decimal_array_column_precision_and_scale(column_name, schema) {
-                        Some((precision, scale)) => {
-                            numeric_scale = Some(u32::try_from(scale).unwrap_or_default());
-                            Some(DataType::List(Arc::new(Field::new(
-                                "item",
-                                DataType::Decimal128(precision, scale),
-                                true,
-                            ))))
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                }
+                let element = projected_field
+                    .and_then(|field| numeric_array_element(field.data_type()))
+                    .unwrap_or(DataType::Decimal128(
+                        NUMERIC_UNDECLARED_PRECISION,
+                        NUMERIC_UNDECLARED_SCALE,
+                    ));
+                Some(DataType::List(Arc::new(Field::new("item", element, true))))
             } else {
                 map_column_type_to_data_type(column_type, column_name)?
             };
@@ -457,7 +437,6 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                 }
                 None => arrow_fields.push(None),
             }
-            postgres_numeric_scales.push(numeric_scale);
             arrow_columns_builders
                 .push(map_data_type_to_array_builder_optional(data_type.as_ref()));
             postgres_types.push(column_type.clone());
@@ -474,10 +453,6 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
 
             let Some(arrow_field) = arrow_fields.get_mut(i) else {
                 return NoArrowFieldForIndexSnafu { index: i }.fail();
-            };
-
-            let Some(postgres_numeric_scale) = postgres_numeric_scales.get_mut(i) else {
-                return NoPostgresScaleForIndexSnafu { index: i }.fail();
             };
 
             match *postgres_type {
@@ -681,81 +656,28 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     let Some(field) = arrow_field.as_ref() else {
                         return NoArrowFieldForIndexSnafu { index: i }.fail();
                     };
-                    append_numeric_to_destination(builder, i, field, v)?;
+                    let Some(builder) = builder else {
+                        return NoBuilderForIndexSnafu { index: i }.fail();
+                    };
+                    append_numeric_to_destination(
+                        builder.as_mut(),
+                        field.name(),
+                        field.data_type(),
+                        v,
+                    )?;
                 }
                 Type::NUMERIC_ARRAY => {
-                    let v: Option<Vec<Option<Decimal>>> =
+                    let v: Option<Vec<Option<NumericText>>> =
                         row.try_get(i).context(FailedToGetRowValueSnafu {
                             pg_type: Type::NUMERIC_ARRAY,
                         })?;
-
-                    let inferred_scale = v
-                        .iter()
-                        .flatten()
-                        .flatten()
-                        .map(Decimal::scale)
-                        .max()
-                        .unwrap_or_default();
-
-                    let dest_scale = postgres_numeric_scale.unwrap_or(inferred_scale);
-                    let decimal_scale = i8::try_from(dest_scale).unwrap_or_default();
-
-                    let decimal_array_builder = builder.get_or_insert_with(|| {
-                        Box::new(ListBuilder::new(
-                            Decimal128Builder::new()
-                                .with_precision_and_scale(38, decimal_scale)
-                                .unwrap_or_default(),
-                        ))
-                    });
-
-                    let Some(decimal_array_builder) = decimal_array_builder
-                        .as_any_mut()
-                        .downcast_mut::<ListBuilder<Decimal128Builder>>()
-                    else {
-                        return FailedToDowncastBuilderSnafu {
-                            postgres_type: format!("{postgres_type}"),
-                        }
-                        .fail();
+                    let Some(field) = arrow_field.as_ref() else {
+                        return NoArrowFieldForIndexSnafu { index: i }.fail();
                     };
-
-                    if arrow_field.is_none() {
-                        let Some(field_name) = column_names.get(i) else {
-                            return NoColumnNameForIndexSnafu { index: i }.fail();
-                        };
-
-                        let new_arrow_field = Field::new(
-                            field_name,
-                            DataType::List(Arc::new(Field::new(
-                                "item",
-                                DataType::Decimal128(38, decimal_scale),
-                                true,
-                            ))),
-                            true,
-                        );
-
-                        *arrow_field = Some(new_arrow_field);
-                    }
-
-                    if postgres_numeric_scale.is_none() {
-                        *postgres_numeric_scale = Some(dest_scale);
+                    let Some(builder) = builder else {
+                        return NoBuilderForIndexSnafu { index: i }.fail();
                     };
-
-                    let Some(values) = v else {
-                        decimal_array_builder.append_null();
-                        continue;
-                    };
-
-                    for item in values {
-                        if let Some(mut decimal) = item {
-                            decimal.rescale(dest_scale);
-                            decimal_array_builder
-                                .values()
-                                .append_value(decimal.mantissa());
-                        } else {
-                            decimal_array_builder.values().append_null();
-                        }
-                    }
-                    decimal_array_builder.append(true);
+                    append_numeric_array(builder.as_mut(), field, v)?;
                 }
                 Type::TIMESTAMP => {
                     let Some(builder) = builder else {
@@ -1648,7 +1570,7 @@ impl<'a> FromSql<'a> for GeometryFromSql<'a> {
     }
 }
 
-/// The projected field a `NUMERIC` result column is read into.
+/// The projected field a `NUMERIC` or `NUMERIC[]` result column is read into.
 ///
 /// By position when the projection has exactly one field per result column,
 /// and by name otherwise. Every caller derives the statement and the schema
@@ -1885,23 +1807,20 @@ impl std::fmt::Display for NumericText {
 /// Appends a `NUMERIC` value to the builder of a `Float64`, `Float32` or
 /// `Int64` destination field.
 fn append_numeric_to_destination(
-    builder: &mut Option<Box<dyn ArrayBuilder>>,
-    index: usize,
-    field: &Field,
+    builder: &mut dyn ArrayBuilder,
+    column: &str,
+    destination: &DataType,
     value: Option<NumericText>,
 ) -> Result<()> {
-    let Some(builder) = builder else {
-        return NoBuilderForIndexSnafu { index }.fail();
-    };
     let not_representable = |value: &NumericText| {
         NumericNotRepresentableSnafu {
-            column: field.name().clone(),
+            column,
             value: value.to_string(),
-            target: field.data_type().clone(),
+            target: destination.clone(),
         }
         .build()
     };
-    match field.data_type() {
+    match destination {
         DataType::Float64 => {
             let Some(builder) = builder.as_any_mut().downcast_mut::<Float64Builder>() else {
                 return FailedToDowncastBuilderSnafu {
@@ -1956,7 +1875,7 @@ fn append_numeric_to_destination(
                     let coefficient = numeric_text_coefficient(&text, *precision, *scale).map_err(
                         |NumericFit::PrecisionTooNarrow| {
                             NumericValueTooLargeSnafu {
-                                column: field.name().clone(),
+                                column,
                                 column_precision: *precision,
                                 column_scale: *scale,
                             }
@@ -2002,6 +1921,49 @@ fn append_numeric_to_destination(
         }
     }
     Ok(())
+}
+
+/// Appends a `NUMERIC[]` value to the builder of a list, each element as a scalar `NUMERIC`.
+fn append_numeric_array(
+    builder: &mut dyn ArrayBuilder,
+    field: &Field,
+    value: Option<Vec<Option<NumericText>>>,
+) -> Result<()> {
+    fn append<B: ArrayBuilder>(
+        builder: &mut dyn ArrayBuilder,
+        column: &str,
+        element: &DataType,
+        value: Option<Vec<Option<NumericText>>>,
+    ) -> Result<()> {
+        let Some(builder) = builder.as_any_mut().downcast_mut::<ListBuilder<B>>() else {
+            return FailedToDowncastBuilderSnafu {
+                postgres_type: format!("{} of {element}", Type::NUMERIC_ARRAY),
+            }
+            .fail();
+        };
+        let is_valid = value.is_some();
+        for value in value.into_iter().flatten() {
+            append_numeric_to_destination(builder.values(), column, element, value)?;
+        }
+        builder.append(is_valid);
+        Ok(())
+    }
+
+    let column = field.name();
+    match numeric_array_element(field.data_type()) {
+        Some(element @ DataType::Float64) => {
+            append::<Float64Builder>(builder, column, &element, value)
+        }
+        Some(element @ DataType::Float32) => {
+            append::<Float32Builder>(builder, column, &element, value)
+        }
+        Some(element @ DataType::Int64) => append::<Int64Builder>(builder, column, &element, value),
+        Some(element) => append::<Decimal128Builder>(builder, column, &element, value),
+        None => FailedToDowncastBuilderSnafu {
+            postgres_type: format!("{} read as {}", Type::NUMERIC_ARRAY, field.data_type()),
+        }
+        .fail(),
+    }
 }
 
 /// The `Decimal128` coefficient of a finite `NumericText` at `precision` and
@@ -2118,20 +2080,21 @@ fn numeric_text_digits(text: &str, scale: i8) -> (bool, String, bool) {
     (negative, kept, round_away_from_zero)
 }
 
-fn get_decimal_array_column_precision_and_scale(
-    column_name: &str,
-    projected_schema: &SchemaRef,
-) -> Option<(u8, i8)> {
-    let field = projected_schema.field_with_name(column_name).ok()?;
-    match field.data_type() {
-        DataType::List(inner_field) | DataType::LargeList(inner_field) => {
-            match inner_field.data_type() {
-                DataType::Decimal128(precision, scale) => Some((*precision, *scale)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+/// The element type of a list that `append_numeric_to_destination` can append to.
+fn numeric_array_element(list: &DataType) -> Option<DataType> {
+    let (DataType::List(item)
+    | DataType::LargeList(item)
+    | DataType::ListView(item)
+    | DataType::LargeListView(item)
+    | DataType::FixedSizeList(item, _)) = list
+    else {
+        return None;
+    };
+    matches!(
+        item.data_type(),
+        DataType::Float64 | DataType::Float32 | DataType::Int64 | DataType::Decimal128(_, _)
+    )
+    .then(|| item.data_type().clone())
 }
 
 #[cfg(test)]
@@ -2143,6 +2106,7 @@ mod tests {
     };
     use geo_types::{point, polygon, Geometry};
     use geozero::{CoordDimensions, ToWkb};
+    use rust_decimal::Decimal;
     use std::str::FromStr;
 
     /// Big-endian 16-bit words, the way `numeric_send` lays a value out.
