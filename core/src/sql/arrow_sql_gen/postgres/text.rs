@@ -30,13 +30,7 @@ impl AsRef<str> for PgText {
 
 impl<'a> FromSql<'a> for PgText {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self> {
-        let mut reader = Reader(raw);
-        let text = render(ty, &mut reader)?;
-        if reader.0.is_empty() {
-            Ok(Self(text))
-        } else {
-            Err(format!("{} bytes follow the {ty} value on the wire", reader.0.len()).into())
-        }
+        Reader(raw).read_all(|raw| render(ty, raw)).map(Self)
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -136,10 +130,19 @@ impl<'a> Reader<'a> {
         Ok(usize::try_from(self.i32()?)?)
     }
 
+    /// What `read` makes of the bytes left, all of which it must read.
+    fn read_all<T>(mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let value = read(&mut self)?;
+        match self.0.len() {
+            0 => Ok(value),
+            left => Err(format!("{left} bytes follow the value on the wire").into()),
+        }
+    }
+
     /// A value preceded by its length.
-    fn sized(&mut self) -> Result<Reader<'a>> {
+    fn sized<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let len = self.len()?;
-        Ok(Reader(self.bytes(len)?))
+        Reader(self.bytes(len)?).read_all(read)
     }
 
     fn rest(&mut self) -> &'a [u8] {
@@ -166,9 +169,9 @@ fn render(ty: &Type, raw: &mut Reader) -> Result<String> {
     match ty.kind() {
         Kind::Range(element) => return range(element, raw),
         Kind::Multirange(element) => {
-            let count = raw.i32()?;
+            let count = raw.len()?;
             let ranges = (0..count)
-                .map(|_| range(element, &mut raw.sized()?))
+                .map(|_| raw.sized(|raw| range(element, raw)))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("{{{}}}", ranges.join(",")));
         }
@@ -184,7 +187,8 @@ fn render(ty: &Type, raw: &mut Reader) -> Result<String> {
         Type::UUID => Ok(uuid::Uuid::from_bytes(raw.array()?).to_string()),
         Type::INET | Type::CIDR => network(*ty == Type::CIDR, raw),
         Type::MACADDR | Type::MACADDR8 => {
-            let octets = raw.rest().iter().map(|octet| format!("{octet:02x}"));
+            let len = if *ty == Type::MACADDR { 6 } else { 8 };
+            let octets = raw.bytes(len)?.iter().map(|octet| format!("{octet:02x}"));
             Ok(octets.collect::<Vec<_>>().join(":"))
         }
         Type::BIT | Type::VARBIT => {
@@ -259,17 +263,16 @@ fn range(element: &Type, raw: &mut Reader) -> Result<String> {
         if flags & infinite != 0 {
             return Ok(String::new());
         }
-        let mut raw = raw.sized()?;
-        let text = match *element {
-            Type::INT4 => raw.i32()?.to_string(),
-            Type::INT8 => raw.i64()?.to_string(),
-            Type::NUMERIC => decode_numeric_wire(raw.rest())?.to_string(),
-            Type::DATE => date(raw.i32()?)?,
-            Type::TIMESTAMP => timestamp(raw.i64()?, "")?,
+        let text = raw.sized(|raw| match *element {
+            Type::INT4 => Ok(raw.i32()?.to_string()),
+            Type::INT8 => Ok(raw.i64()?.to_string()),
+            Type::NUMERIC => Ok(decode_numeric_wire(raw.rest())?.to_string()),
+            Type::DATE => date(raw.i32()?),
+            Type::TIMESTAMP => timestamp(raw.i64()?, ""),
             // The session's time zone is UTC.
-            Type::TIMESTAMPTZ => timestamp(raw.i64()?, "+00")?,
-            _ => return Err(format!("a range of {element} has no text form here").into()),
-        };
+            Type::TIMESTAMPTZ => timestamp(raw.i64()?, "+00"),
+            _ => Err(format!("a range of {element} has no text form here").into()),
+        })?;
         // Only a time has a character that a range quotes: the space after its date.
         Ok(if text.contains(' ') {
             format!("\"{text}\"")
@@ -527,7 +530,7 @@ fn push_lexeme(text: &mut String, lexeme: &str) {
 
 /// `tsvectorout`.
 fn ts_vector(raw: &mut Reader) -> Result<String> {
-    let count = raw.i32()?;
+    let count = raw.len()?;
     let mut text = String::new();
     for index in 0..count {
         if index > 0 {
@@ -578,7 +581,7 @@ fn ts_query(raw: &mut Reader) -> Result<String> {
     const NOT_PRIORITY: u8 = 4;
     const OPERAND_PRIORITY: u8 = 5;
 
-    let count = raw.i32()?;
+    let count = raw.len()?;
     let items = (0..count)
         .map(|_| {
             Ok(match raw.u8()? {
@@ -667,4 +670,44 @@ fn ts_query_operand(raw: &mut Reader) -> Result<String> {
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text itself is compared with a server's in `tests/postgres/text_types.rs`. A server
+    /// does not send these: each would read as another value if it were not refused.
+    #[test]
+    fn a_malformed_value_is_refused() {
+        let read = |ty: &Type, raw: &[u8]| PgText::from_sql(ty, raw).map(|text| text.0);
+        let minus_one = (-1_i32).to_be_bytes();
+        for ty in [
+            Type::TS_VECTOR,
+            Type::TSQUERY,
+            Type::INT4MULTI_RANGE,
+            Type::VARBIT,
+        ] {
+            read(&ty, &[0; 4]).unwrap_or_else(|e| panic!("{ty} of nothing: {e}"));
+            assert!(read(&ty, &minus_one).is_err(), "{ty} of a negative length");
+            assert!(read(&ty, &[0; 5]).is_err(), "{ty} with a byte left");
+            assert!(read(&ty, &[0; 3]).is_err(), "{ty} that ends early");
+        }
+        assert_eq!(
+            read(&Type::MACADDR, &[1; 6]).expect("six bytes"),
+            "01:01:01:01:01:01"
+        );
+        for len in [5, 7, 8] {
+            assert!(read(&Type::MACADDR, &vec![1; len]).is_err(), "{len} bytes");
+        }
+        // `[1,)`, then the same with a bound of five bytes.
+        let bound = |len: u8| [&[0x12, 0, 0, 0, len][..], &[0, 0, 0, 1, 0][..len.into()]].concat();
+        assert_eq!(read(&Type::INT4_RANGE, &bound(4)).expect("a bound"), "[1,)");
+        assert!(read(&Type::INT4_RANGE, &bound(5)).is_err());
+        // An operator without operands, and two operands without an operator.
+        assert!(read(&Type::TSQUERY, &[0, 0, 0, 1, 2, 2]).is_err());
+        let word = [1, 0, 0, b'a', 0];
+        let two_words = [&[0, 0, 0, 2][..], &word, &word].concat();
+        assert!(read(&Type::TSQUERY, &two_words).is_err());
+    }
 }

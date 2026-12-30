@@ -312,6 +312,32 @@ async fn check_text_types(db: &Database) {
         );
     }
 
+    // The server compares the values, not their text: `[1,4]` is `[1,5)`.
+    db.execute(
+        "CREATE TABLE filtered (id int, v int4range); \
+         INSERT INTO filtered VALUES (1, '[1,5)'), (2, '[1,4)'), (3, NULL);",
+    )
+    .await;
+    let table = SqlTable::new("postgres", &db.dyn_pool, "filtered", Some(Engine::Postgres))
+        .await
+        .expect("table");
+    let ctx = SessionContext::new();
+    ctx.register_table("filtered", Arc::new(table))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT v FROM filtered WHERE v = '[1,4]'")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("rows");
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).expect("batch");
+    let expected = db
+        .texts("SELECT format('%s', v) FROM filtered WHERE v = '[1,4]'")
+        .await;
+    assert_eq!(expected, [Some("[1,5)".to_string())]);
+    assert_eq!(texts(batch.column(0)), expected);
+
     // A query of many words nests as deep as it has operators. One this long fits no table.
     db.execute(
         "CREATE VIEW long_query AS \
