@@ -317,7 +317,7 @@ impl MySQLConnectionPool {
         params: HashMap<String, SecretString>,
         configure_pool: impl FnOnce(PoolOpts) -> PoolOpts + Send,
     ) -> Result<Self> {
-        Self::build(params, configure_pool, None).await
+        Self::build(params, with_pool_opts(configure_pool), None).await
     }
 
     /// Creates a new instance of `MySQLConnectionPool` as [`Self::new_with_pool_opts`] does,
@@ -337,12 +337,35 @@ impl MySQLConnectionPool {
         configure_pool: impl FnOnce(PoolOpts) -> PoolOpts + Send,
         observe: impl Fn(&MySQLServerIdentity) + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::build(params, configure_pool, Some(Arc::new(observe))).await
+        Self::build(
+            params,
+            with_pool_opts(configure_pool),
+            Some(Arc::new(observe)),
+        )
+        .await
+    }
+
+    /// Creates a new instance of `MySQLConnectionPool` as [`Self::new_with_pool_opts_and_observer`]
+    /// does, passing all of the connection options through `configure` rather than only the
+    /// pool options, so a caller can also set socket options such as TCP keepalive.
+    ///
+    /// `configure` receives the options read from `params`, from the `connection_string` URL
+    /// when one is given, and what it returns is what the pool uses on both paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is a problem creating the connection pool.
+    pub async fn new_with_opts_and_observer(
+        params: HashMap<String, SecretString>,
+        configure: impl FnOnce(Opts) -> Opts + Send,
+        observe: impl Fn(&MySQLServerIdentity) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::build(params, configure, Some(Arc::new(observe))).await
     }
 
     async fn build(
         params: HashMap<String, SecretString>,
-        configure_pool: impl FnOnce(PoolOpts) -> PoolOpts + Send,
+        configure: impl FnOnce(Opts) -> Opts + Send,
         observe: Option<ObserveFn>,
     ) -> Result<Self> {
         // Remove the "mysql_" prefix from the keys to keep backward compatibility
@@ -430,9 +453,8 @@ impl MySQLConnectionPool {
             params.get("time_zone").map(SecretBox::expose_secret),
         ));
 
-        let opts = mysql_async::Opts::from(connection_string);
-        let pool_opts = configure_pool(opts.pool_opts().clone());
-        let mut opts_builder = OptsBuilder::from_opts(opts.clone()).pool_opts(pool_opts);
+        let opts = configure(mysql_async::Opts::from(connection_string));
+        let mut opts_builder = OptsBuilder::from_opts(opts.clone());
         if let Some(observe) = observe {
             let observer = NewConnectionObserver::new(observe, &opts);
             opts_builder = opts_builder.after_connect(move |conn| {
@@ -549,6 +571,16 @@ async fn wait_for_returned_connection(metrics: &Metrics) {
     let deadline = Instant::now() + RETURNED_CONNECTION_TIMEOUT;
     while recycled(metrics) == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Adapts a hook that sets only the pool options to one that receives all of the options.
+fn with_pool_opts(
+    configure_pool: impl FnOnce(PoolOpts) -> PoolOpts + Send,
+) -> impl FnOnce(Opts) -> Opts + Send {
+    move |opts| {
+        let pool_opts = configure_pool(opts.pool_opts().clone());
+        OptsBuilder::from_opts(opts).pool_opts(pool_opts).into()
     }
 }
 
