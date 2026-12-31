@@ -1547,6 +1547,56 @@ mod tests {
             .expect("healthy prepare after unrelated failures");
     }
 
+    #[test]
+    fn test_recovery_retries_while_attachments_keep_going_stale() {
+        use crate::sql::db_connection_pool::dbconnection::duckdbconn::DuckDBAttachments;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peer_path = dir.path().join("peer.db").to_string_lossy().to_string();
+        write_peer(dir.path(), &peer_path);
+
+        let attachments =
+            DuckDBAttachments::new("main", &[Arc::from(peer_path.as_str()) as Arc<str>]);
+        let conn = Connection::open(dir.path().join("main.db")).expect("open main");
+        attachments.attach_once(&conn).expect("attach");
+        let peer_conn = conn.try_clone().expect("second connection");
+
+        // What a statement sees when another connection re-attaches a replaced
+        // file between this connection's recovery and its retry.
+        let count_during_reattach = |c: &Connection| {
+            attachments.detach(&peer_conn).expect("detach");
+            let result = c.query_row("SELECT COUNT(1) FROM peer_data", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            attachments.attach(&peer_conn).expect("re-attach");
+            result
+        };
+
+        let calls = std::cell::Cell::new(0);
+        let rows = attachments
+            .with_attachment_recovery(&conn, |c| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= 2 {
+                    count_during_reattach(c)
+                } else {
+                    c.query_row("SELECT COUNT(1) FROM peer_data", [], |row| row.get(0))
+                }
+            })
+            .expect("recovers after two consecutive re-attaches");
+        assert_eq!(rows, 2);
+        assert_eq!(calls.get(), 3);
+
+        let calls = std::cell::Cell::new(0);
+        let err = attachments
+            .with_attachment_recovery(&conn, |c| {
+                calls.set(calls.get() + 1);
+                count_during_reattach(c)
+            })
+            .expect_err("a statement that every retry finds detached must fail");
+        assert!(err.to_string().contains("attachment_"), "{err}");
+        assert_eq!(calls.get(), 5, "the retries must be bounded");
+    }
+
     /// Queries succeed while a peer database file is repeatedly replaced.
     ///
     /// Readers go through `query_arrow`, half of them across the attachment,

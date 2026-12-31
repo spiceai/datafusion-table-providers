@@ -111,6 +111,10 @@ struct AttachedState {
 /// Prefix shared by every alias attached databases are exposed under.
 const ATTACHMENT_ALIAS_PREFIX: &str = "attachment_";
 
+/// Each re-attach of a replaced file detaches for every connection, so a
+/// statement can lose its attachments again between a recovery and its retry.
+const MAX_ATTACHMENT_RECOVERY_RETRIES: usize = 4;
+
 /// Configuration and state for attaching external DuckDB databases.
 #[derive(Debug)]
 pub struct DuckDBAttachments {
@@ -295,8 +299,8 @@ impl DuckDBAttachments {
             .contains(&format!("{ATTACHMENT_ALIAS_PREFIX}{}_", self.random_id))
     }
 
-    /// Runs `op`, retrying once if a concurrent re-attach invalidated this
-    /// connection's attachments.
+    /// Runs `op`, retrying up to [`MAX_ATTACHMENT_RECOVERY_RETRIES`] times while
+    /// concurrent re-attaches keep invalidating this connection's attachments.
     ///
     /// A re-attach breaks both a bind (`Catalog "attachment_..." does not
     /// exist`) and the start of an already-prepared statement (`Prepared
@@ -311,23 +315,26 @@ impl DuckDBAttachments {
     /// # Errors
     ///
     /// Returns the original error if it is not a stale-attachment failure, or
-    /// the retry's error if recovery did not help.
+    /// the last retry's error if recovery did not help.
     pub(crate) fn with_attachment_recovery<T>(
         &self,
         conn: &Connection,
         mut op: impl FnMut(&Connection) -> duckdb::Result<T>,
     ) -> duckdb::Result<T> {
-        match op(conn) {
-            Ok(value) => Ok(value),
-            Err(e) if self.is_stale_attachment_error(&e) => {
-                if let Err(re) = self.reattach_locked(conn) {
-                    tracing::warn!("Failed to re-establish DuckDB attachments: {re}");
-                    return Err(e);
+        let mut result = op(conn);
+        for _ in 0..MAX_ATTACHMENT_RECOVERY_RETRIES {
+            match &result {
+                Err(e) if self.is_stale_attachment_error(e) => {
+                    if let Err(re) = self.reattach_locked(conn) {
+                        tracing::warn!("Failed to re-establish DuckDB attachments: {re}");
+                        break;
+                    }
+                    result = op(conn);
                 }
-                op(conn)
+                _ => break,
             }
-            Err(e) => Err(e),
         }
+        result
     }
 
     /// Re-attaches under the cache lock, refreshing the cached state.
