@@ -16,7 +16,7 @@ use arrow::compute::concat_batches;
 
 use arrow::{
     array::*,
-    datatypes::{i256, DataType, Field, Schema, TimeUnit, UInt16Type},
+    datatypes::{i256, DataType, Field, Float64Type, Schema, TimeUnit, UInt16Type},
 };
 
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::AsyncDbConnection;
@@ -1117,6 +1117,88 @@ async fn test_mysql_sql_keeps_double_quotes() {
         assert_double_quotes_reach_mysql(&federated, "quotes").await;
     }
 
+    mysql_container.remove().await.expect("container to stop");
+}
+
+/// MySQL averages integers as a `DECIMAL` with 4 decimals, and DataFusion as a `Float64`.
+#[cfg(feature = "mysql-federation")]
+#[test_log::test(tokio::test)]
+async fn test_mysql_average_of_integers_keeps_its_digits() {
+    let port = crate::get_random_port();
+    let mysql_container = start_mysql_container(port).await;
+    let pool = Arc::new(
+        common::get_mysql_connection_pool(port, None)
+            .await
+            .expect("MySQL connection pool to be created"),
+    );
+    let conn = pool.connect_direct().await.expect("connection to open");
+    for statement in [
+        "CREATE TABLE ones (id INT PRIMARY KEY, one INT)",
+        "SET SESSION cte_max_recursion_depth = 50000",
+        "INSERT INTO ones WITH RECURSIVE q (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 50000) SELECT n, n = 1 FROM q",
+    ] {
+        conn.execute(statement, &[])
+            .await
+            .expect("setup statement to run");
+    }
+    let ctx = SessionContext::new_with_state(datafusion_federation::default_session_state());
+    ctx.register_table(
+        "ones",
+        MySQLTableFactory::new(Arc::clone(&pool))
+            .table_provider(TableReference::bare("ones"))
+            .await
+            .expect("table provider to be created"),
+    )
+    .expect("table to be registered");
+    for query in [
+        "SELECT avg(one) FROM ones",
+        "SELECT avg(one) OVER () FROM ones ORDER BY id LIMIT 1",
+        "SELECT max(a) FROM (SELECT avg(one) AS a FROM ones GROUP BY id > 0) AS q",
+    ] {
+        let batches = ctx
+            .sql(query)
+            .await
+            .expect("query to plan")
+            .collect()
+            .await
+            .expect("query to run");
+        let average = batches[0].column(0).as_primitive::<Float64Type>().value(0);
+        assert!((average - 0.00002).abs() < 1e-12, "{query}: {average}");
+    }
+
+    // Exact sums: a DOUBLE accumulator loses the 1 beside 2^54.
+    for statement in [
+        "CREATE TABLE wide (id INT PRIMARY KEY, i BIGINT, u BIGINT UNSIGNED)",
+        "INSERT INTO wide VALUES (1, 18014398509481984, 18446744073709551615), (2, 1, 18446744073709551615), (3, -18014398509481984, 18446744073709551615), (4, 0, 18446744073709551615)",
+    ] {
+        conn.execute(statement, &[])
+            .await
+            .expect("setup statement to run");
+    }
+    ctx.register_table(
+        "wide",
+        MySQLTableFactory::new(Arc::clone(&pool))
+            .table_provider(TableReference::bare("wide"))
+            .await
+            .expect("table provider to be created"),
+    )
+    .expect("table to be registered");
+    let batches = ctx
+        .sql("SELECT avg(i), avg(u), avg(i) * avg(i) * avg(i) * avg(i) FROM wide")
+        .await
+        .expect("query to plan")
+        .collect()
+        .await
+        .expect("query to run");
+    let average = |column: usize| {
+        batches[0]
+            .column(column)
+            .as_primitive::<Float64Type>()
+            .value(0)
+    };
+    assert_eq!(average(0), 0.25);
+    assert_eq!(average(1), 18_446_744_073_709_551_615_u64 as f64);
+    assert_eq!(average(2), 0.25_f64.powi(4));
     mysql_container.remove().await.expect("container to stop");
 }
 
