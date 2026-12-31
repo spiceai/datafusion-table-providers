@@ -5,11 +5,14 @@ use datafusion_table_providers::sql::db_connection_pool::mysqlpool::{
 use datafusion_table_providers::sql::{
     db_connection_pool::DbConnectionPool, sql_provider_datafusion::SqlTable,
 };
+use futures::TryStreamExt;
 use mysql_async::prelude::{Queryable, ToValue};
 use mysql_async::PoolConstraints;
 use rstest::{fixture, rstest};
 use std::sync::Arc;
 use std::time::Duration;
+
+use arrow::compute::concat_batches;
 
 use arrow::{
     array::*,
@@ -470,6 +473,47 @@ VALUES
         None,
     )
     .await;
+}
+
+/// A function over a `TEXT` or `BLOB` column has a wire type of its own, which a column never has.
+async fn test_mysql_functions_over_text(port: usize) {
+    let pool = common::get_mysql_connection_pool(port, None)
+        .await
+        .expect("MySQL connection pool to be created");
+    let conn = pool.connect_direct().await.expect("connection to open");
+    for statement in [
+        "DROP TABLE IF EXISTS text_functions",
+        "CREATE TABLE text_functions (id INT, name TEXT, code VARCHAR(10), data BLOB)",
+        "INSERT INTO text_functions VALUES (1, 'say hi', 'ab', X'FF00'), (2, '', '', ''), (3, NULL, NULL, NULL)",
+    ] {
+        conn.execute(statement, &[])
+            .await
+            .expect("setup statement to run");
+    }
+    let batches: Vec<RecordBatch> = conn
+        .query_arrow(
+            "SELECT UPPER(name) AS u, SUBSTR(name, 5) AS s, REPEAT(code, id + 1) AS r, CONCAT(data, data) AS b
+             FROM text_functions ORDER BY id",
+            &[],
+            None,
+        )
+        .await
+        .expect("query to run")
+        .try_collect()
+        .await
+        .expect("rows to be read");
+    let batch = concat_batches(&batches[0].schema(), &batches).expect("batches to concatenate");
+    let expected: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![Some("SAY HI"), Some(""), None])),
+        Arc::new(StringArray::from(vec![Some("hi"), Some(""), None])),
+        Arc::new(StringArray::from(vec![Some("abab"), Some(""), None])),
+        Arc::new(BinaryArray::from(vec![
+            Some(&[0xFF, 0, 0xFF, 0][..]),
+            Some(&[][..]),
+            None,
+        ])),
+    ];
+    assert_eq!(batch.columns(), expected.as_slice());
 }
 
 async fn test_mysql_string_types(port: usize) {
@@ -1725,6 +1769,7 @@ async fn test_mysql_arrow_oneway() {
     test_mysql_time_types(port).await;
     test_mysql_enum_types(port).await;
     test_mysql_blob_types(port).await;
+    test_mysql_functions_over_text(port).await;
     test_mysql_string_types(port).await;
     test_mysql_decimal_types_to_decimal128(port).await;
     test_mysql_decimal_types_to_decimal256(port).await;

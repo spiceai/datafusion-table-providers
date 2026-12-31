@@ -139,7 +139,7 @@ pub fn rows_to_arrow(
         let row = &rows[0];
         for (column_index, column) in row.columns().iter().enumerate() {
             let column_name = column.name_str();
-            let column_type = column.column_type();
+            let column_type = wire_blob_type(column.column_type());
             let projected_field = projected_schema.as_ref().and_then(|schema| {
                 if schema.fields().len() == row.columns().len() {
                     schema.fields().get(column_index).map(Arc::as_ref)
@@ -834,6 +834,18 @@ fn to_decimal_256(decimal: &BigDecimal) -> i256 {
     array.copy_from_slice(&bigint_bytes);
 
     i256::from_le_bytes(array)
+}
+
+/// MySQL sends every `TEXT` and `BLOB` column as `MYSQL_TYPE_BLOB`, whatever its size, but gives
+/// the result of a function over one the type of its size: `UPPER(text_col)` is a
+/// `MYSQL_TYPE_MEDIUM_BLOB`, and `REPEAT(s, n)`, whose size is not known, a `MYSQL_TYPE_LONG_BLOB`.
+fn wire_blob_type(column_type: ColumnType) -> ColumnType {
+    match column_type {
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+        | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+        | ColumnType::MYSQL_TYPE_LONG_BLOB => ColumnType::MYSQL_TYPE_BLOB,
+        _ => column_type,
+    }
 }
 
 /// Determines whether a MySQL column should be treated as binary.
